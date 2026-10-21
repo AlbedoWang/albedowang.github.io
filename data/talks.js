@@ -5,7 +5,7 @@
 window.TALKS = [
   {
     when: "Jun 2026",
-    title: "Google AI Systems DevLabs Summer 2026",
-    venue: "Talk",
+    title: "Joint Sharding and Placement for Video Generation on TPUs",
+    venue: "Google AI Systems DevLabs",
   },
 ];

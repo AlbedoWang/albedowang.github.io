@@ -10,8 +10,8 @@ window.PROFILE = {
   location: "Houston, TX",
   email: "kw118 AT rice DOT edu",
   interests: [
-    "Efficient ML Systems",
-    "LLM Serving and Training Systems",
-    "Distributed Systems",
+    "Auto-Parallelization and ML Compilers",
+    "Large-Scale Training and Inference",
+    "Distributed ML Systems",
   ],
 };
