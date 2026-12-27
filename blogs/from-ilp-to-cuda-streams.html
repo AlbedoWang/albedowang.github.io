@@ -6,6 +6,21 @@
 <title>From ILP to CUDA Streams | When Does Overlap Speed Up Distributed Training?</title>
 <meta name="author" content="Kaijian Wang">
 <meta name="description" content="A training compiler’s view of data dependencies, tiled matrix multiplication, gradient reductions and the cost of a CUDA stream wait.">
+<link rel="canonical" href="https://albedowang.github.io/blogs/from-ilp-to-cuda-streams.html">
+<meta property="og:type" content="article">
+<meta property="og:title" content="From ILP to CUDA Streams: When Does Overlap Speed Up Distributed Training?">
+<meta property="og:description" content="A training compiler’s view of data dependencies, tiled matrix multiplication, gradient reductions and the cost of a CUDA stream wait.">
+<meta property="og:url" content="https://albedowang.github.io/blogs/from-ilp-to-cuda-streams.html">
+<meta property="og:image" content="https://albedowang.github.io/blogs/og-from-ilp-to-cuda-streams.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A timeline shows how computing the first tile while the second block arrives lets a tiled GEMM finish earlier.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="From ILP to CUDA Streams: When Does Overlap Speed Up Distributed Training?">
+<meta name="twitter:description" content="A training compiler’s view of data dependencies, tiled matrix multiplication, gradient reductions and the cost of a CUDA stream wait.">
+<meta name="twitter:image" content="https://albedowang.github.io/blogs/og-from-ilp-to-cuda-streams.png">
+<meta name="twitter:image:alt" content="A timeline shows how computing the first tile while the second block arrives lets a tiled GEMM finish earlier.">
 <!-- Font license
 Copyright 2021 The Hanken Grotesk Project Authors (https://github.com/marcologous/hanken-grotesk)
 
