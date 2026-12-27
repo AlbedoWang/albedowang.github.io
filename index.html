@@ -190,13 +190,13 @@
      Each file defines one section. Load order matters only in
      that they must all be loaded before the main script below.
      ============================================================ -->
-<script src="./data/profile.js"></script>
-<script src="./data/about.js"></script>
-<script src="./data/experience.js"></script>
+<script src="./data/profile.js?v=20261227"></script>
+<script src="./data/about.js?v=20261227"></script>
+<script src="./data/experience.js?v=20261227"></script>
 <script src="./data/publications.js"></script>
 <script src="./data/talks.js"></script>
 <script src="./data/projects.js"></script>
-<script src="./data/blogs.js"></script>
+<script src="./data/blogs.js?v=20261227"></script>
 <script src="./data/contact.js"></script>
 <script>
 /* assemble the DATA object from the per-section files above */
@@ -266,8 +266,8 @@ function cmdAbout() {
   printBlock(`
     <h2>about</h2>
     <h1>${esc(DATA.name)} <span class="dim">· ${esc(DATA.role)}</span></h1>
-    <p class="muted">${esc(DATA.affiliation)}</p>
-    <p class="muted">advised by <span style="color:var(--accent-2)">${esc(DATA.advisor)}</span> · ${esc(DATA.location)}</p>
+    <p class="muted"><a href="https://www.rice.edu" target="_blank" rel="noopener">${esc(DATA.affiliation)}</a></p>
+    <p class="muted">advised by <a href="https://www.wang-yuke.com/" target="_blank" rel="noopener">${esc(DATA.advisor)}</a> · ${esc(DATA.location)}</p>
     <div style="height:6px"></div>
     ${lines}
     <div style="height:6px"></div>
@@ -412,7 +412,6 @@ function run(raw, { echo = true } = {}) {
   } else {
     printErr(`command not found: ${cmd} — try /help`);
   }
-  scrollToBottom();
 }
 
 function scrollToBottom() {
@@ -431,6 +430,7 @@ input.addEventListener("keydown", (e) => {
       history.push(v);
       histIdx = history.length;
       run(v);
+      scrollToBottom();
     }
     input.value = "";
     e.preventDefault();
@@ -483,8 +483,9 @@ screenEl.addEventListener("click", (e) => {
 
 /* ---------- boot ---------- */
 (function boot() {
+  run("/about");
   run("/help");
-  input.focus();
+  input.focus({ preventScroll: true });
   updateMirror();
 })();
 </script>
