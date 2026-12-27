@@ -10,8 +10,7 @@ window.PROFILE = {
   location: "Houston, TX",
   email: "kw118 AT rice DOT edu",
   interests: [
-    "Auto-Parallelization and ML Compilers",
-    "Large-Scale Training and Inference",
-    "Distributed ML Systems",
+    "ML Compilers",
+    "Scaling Training Infra",
   ],
 };

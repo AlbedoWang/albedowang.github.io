@@ -4,7 +4,13 @@
    ============================================================ */
 window.EXPERIENCE = [
   {
-    when: "May 2026 — Present",
+    when: "Present",
+    what: "Student Researcher",
+    where: "Google Cloud AI Research",
+    note: "Infrastructure for large-scale training.",
+  },
+  {
+    when: "2026",
     what: "Research Scientist Intern",
     where: "Meta Superintelligence Labs – Infra",
     note: "PyTorch Distributed Team — AutoParallel. Mentors: Dr. Sanket Purandare and Aditya Venkataraman.<br>N-D sharding search, composable data/tensor/context/expert parallelism, physical shard ordering, and integration with torchtitan GraphTrainer.",

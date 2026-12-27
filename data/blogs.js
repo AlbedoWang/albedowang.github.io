@@ -4,6 +4,11 @@
    ============================================================ */
 window.BLOGS = [
   {
+    date: "2026-12-27",
+    title: "From ILP to CUDA Streams: When Does Overlap Speed Up Distributed Training?",
+    href: "./blogs/from-ilp-to-cuda-streams.html",
+  },
+  {
     date: "2026-04-26",
     title: "A Walk Through the JAX Compiler Stack and Shardy",
     href: "./blogs/viewer.html?post=jax_shardy",

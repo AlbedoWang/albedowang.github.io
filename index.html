@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Kaijian Wang — CS PhD</title>
-<meta name="description" content="Kaijian Wang, Computer Science Ph.D. student at Rice University. Distributed ML systems, auto-parallelization, and large-scale training and inference." />
+<meta name="description" content="Kaijian Wang, Computer Science Ph.D. student at Rice University and Student Researcher at Google Cloud AI Research. ML compilers and training infrastructure." />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet" />
@@ -481,11 +481,9 @@ screenEl.addEventListener("click", (e) => {
   input.focus();
 });
 
-/* ---------- boot: show about + experience + help immediately ---------- */
+/* ---------- boot ---------- */
 (function boot() {
-  run("/about",      { echo: true });
-  run("/experience", { echo: true });
-  run("/help",       { echo: true });
+  run("/help");
   input.focus();
   updateMirror();
 })();
