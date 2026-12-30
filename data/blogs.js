@@ -6,7 +6,7 @@ window.BLOGS = [
   {
     date: "2026-12-27",
     title: "Beyond Sharding: Rethinking Auto-Parallelization for Distributed Training",
-    href: "./blogs/from-ilp-to-cuda-streams.html",
+    href: "./blogs/beyond-sharding.html",
   },
   {
     date: "2026-04-26",
