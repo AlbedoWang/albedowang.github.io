@@ -5,7 +5,7 @@
 window.BLOGS = [
   {
     date: "2026-12-27",
-    title: "From ILP to CUDA Streams: When Does Overlap Speed Up Distributed Training?",
+    title: "Beyond Sharding: Rethinking Auto-Parallelization for Distributed Training",
     href: "./blogs/from-ilp-to-cuda-streams.html",
   },
   {

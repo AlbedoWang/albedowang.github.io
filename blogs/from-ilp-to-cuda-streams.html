@@ -3,23 +3,23 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>From ILP to CUDA Streams | When Does Overlap Speed Up Distributed Training?</title>
+<title>Beyond Sharding | Rethinking Auto-Parallelization for Distributed Training</title>
 <meta name="author" content="Kaijian Wang">
 <meta name="description" content="A training compiler’s view of data dependencies, tiled matrix multiplication, gradient reductions and the cost of a CUDA stream wait.">
 <link rel="canonical" href="https://albedowang.github.io/blogs/from-ilp-to-cuda-streams.html">
 <meta property="og:type" content="article">
-<meta property="og:title" content="From ILP to CUDA Streams: When Does Overlap Speed Up Distributed Training?">
+<meta property="og:title" content="Beyond Sharding: Rethinking Auto-Parallelization for Distributed Training">
 <meta property="og:description" content="A training compiler’s view of data dependencies, tiled matrix multiplication, gradient reductions and the cost of a CUDA stream wait.">
 <meta property="og:url" content="https://albedowang.github.io/blogs/from-ilp-to-cuda-streams.html">
-<meta property="og:image" content="https://albedowang.github.io/blogs/og-from-ilp-to-cuda-streams.png">
+<meta property="og:image" content="https://albedowang.github.io/blogs/og-beyond-sharding.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="A timeline shows how computing the first tile while the second block arrives lets a tiled GEMM finish earlier.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="From ILP to CUDA Streams: When Does Overlap Speed Up Distributed Training?">
+<meta name="twitter:title" content="Beyond Sharding: Rethinking Auto-Parallelization for Distributed Training">
 <meta name="twitter:description" content="A training compiler’s view of data dependencies, tiled matrix multiplication, gradient reductions and the cost of a CUDA stream wait.">
-<meta name="twitter:image" content="https://albedowang.github.io/blogs/og-from-ilp-to-cuda-streams.png">
+<meta name="twitter:image" content="https://albedowang.github.io/blogs/og-beyond-sharding.png">
 <meta name="twitter:image:alt" content="A timeline shows how computing the first tile while the second block arrives lets a tiled GEMM finish earlier.">
 <!-- Font license
 Copyright 2021 The Hanken Grotesk Project Authors (https://github.com/marcologous/hanken-grotesk)
@@ -137,6 +137,7 @@ a:hover{text-decoration-color:currentColor}
 b,strong,h1,h2,h3{color:#1f1f1f;font-weight:600}
 h1,h2,h3{line-height:1.18;letter-spacing:-.015em;text-wrap:balance}
 h1{margin:0 0 18px;font-size:clamp(29px,4vw,38px);letter-spacing:-.021em;line-height:1.12}
+h1 span{display:block;margin-top:.18em;font-size:.85em;font-weight:500;line-height:1.16;text-wrap:balance}
 .meta{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px 16px;font-size:15px;line-height:1.45;color:var(--quiet);margin:0 0 24px}
 .byline strong{font-size:1.24em}
 .byline small{display:block;font-size:.96em;text-wrap:pretty}
@@ -343,7 +344,7 @@ details::details-content{display:block;content-visibility:visible}details summar
 <header class="bar"><div><a href="../?v=57e6f7b">← Kaijian Wang</a><span>Blog &nbsp;/&nbsp; Distributed training</span></div></header>
 <main><article>
 <section class="part" id="intro">
-<h1>From ILP to CUDA Streams<br>When Does Overlap Speed Up Distributed Training?</h1>
+<h1>Beyond Sharding <span>Rethinking Auto-Parallelization for Distributed Training</span></h1>
 <div class="meta"><div class="byline"><strong>Kaijian Wang</strong><small>Rice University · prev. Meta Superintelligence Labs, PyTorch Distributed</small></div>
 <span>21 min read &nbsp;·&nbsp; <a href="#references">References</a></span></div>
 <p>I’ve been exploring auto-parallelization for a while. Recently, I used an auto-parallelizing compiler I built to compare two ways to run the same training step. Each GPU held the same shards in both runs. One plan finished forward earlier, then gave up almost its entire lead in backward. This post follows the data through both plans to see where overlap helped and what a training compiler could learn from the difference.</p>
