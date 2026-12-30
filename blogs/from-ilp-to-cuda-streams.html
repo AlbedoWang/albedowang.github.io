@@ -428,7 +428,8 @@ details::details-content{display:block;content-visibility:visible}details summar
 </section>
 <section class="part" id="part1">
 <h2 id="sec1"><a href="#sec1" class="number" aria-label="Section 2">2</a><span>Problem: A faster forward pass leaves step time nearly unchanged</span></h2>
-<p>Two training plans for Llama 3 8B on 16 H100s agreed on how to shard each operation. They differed in how they scheduled the <strong>up projection</strong> of the feed-forward network (MLP). It expands each token to 14,336 features. A parallel projection followed by SiLU produces a gate that scales them before the down projection restores the original width.</p>
+<p>To see whether starting early helps, we used a prototype compiler to generate two <strong>execution plans</strong> for the same Llama 3 8B training step on 16 H100s. Each plan tells every GPU which computations and transfers to run and in what order, from the forward pass through the optimizer update.</p>
+<p>For the <strong>whole plan</strong>, the compiler scheduled each GPU’s share of an operation as a single unit. It then kept the sharding fixed and searched again, this time allowing smaller blocks of work, or <em>tiles</em>. In the <strong>tiled plan</strong>, it chose to split only the <strong>up projection</strong> in each layer’s feed-forward network (MLP). This projection expands each token independently from 4,096 to 14,336 features.</p>
 <figure class="architecture" id="llama-up"><div class="chart"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="llama-up700-title llama-up700-desc" width="700" height="153" viewBox="0 0 700 153">
 <title id="llama-up700-title">Feed-forward network</title>
 <desc id="llama-up700-desc">The same 4,096 input features feed two projections. The up projection produces 14,336 features. SiLU applied to the gate projection scales them element by element. The down projection returns 4,096 features.</desc>
@@ -506,8 +507,8 @@ details::details-content{display:block;content-visibility:visible}details summar
 </g>
 </svg>
 </div></figure>
-<p>The compiler can change the split from one operation to the next. For the up projection, each machine handled half of a 16,384-token sequence. Within a machine, the input was split by token and the work by output channel. GPU 0 had 8,192 ÷ 8 = <strong>1,024 local rows</strong>, but it needed to produce 14,336 ÷ 8 = <strong>1,792 channels for all 8,192 rows</strong>. Each of its seven peers had 1,024 × 4,096 BF16 values to send. At two bytes each, that’s 8 MiB per peer.</p>
-<p>The <strong>whole</strong> plan waited for all 56 MiB and ran one matrix multiplication (GEMM). Each output row needs just one input row, so the <strong>tiled</strong> plan ran eight GEMMs, starting with the local rows while the copy engine pulled the rest. In a profiled replay, seven GEMMs had finished on average when the last copy ended.</p>
+<p>For this projection, each machine handled 8,192 of 16,384 tokens. Its eight GPUs split inputs by token and work by output channel. GPU 0 had <strong>1,024 local rows</strong> but had to produce <strong>1,792 channels for all 8,192 rows</strong>. Each of its seven peers sent 1,024 × 4,096 BF16 values, or 8 MiB.</p>
+<p>In the whole plan, GPU 0 waited for all 56 MiB and ran one matrix multiplication (GEMM). In the tiled plan, it ran eight GEMMs of 1,024 rows each, starting with its local rows while the copy engine fetched the rest. In a profiled replay, seven GEMMs had finished on average when the last copy ended.</p>
 <div class="withnote"><figure id="fig1"><div class="chart" tabindex="0" role="region" aria-label="Figure 1"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="step-title step-desc" width="756" height="234" viewBox="0 0 756 234">
 <title id="step-title">Step and phase times for the two 8B training plans</title>
 <desc id="step-desc">Nine measurements per plan. Forward times are lower with tiling and backward times are higher. Full-step observations overlap. The plans ran separately, whole first.</desc>
@@ -694,7 +695,7 @@ details::details-content{display:block;content-visibility:visible}details summar
 </tr>
 </tbody>
 </table></div><p class="note">Median ± sample standard deviation (SD) of nine two-step samples per plan after three warm-up pairs. Phase medians need not add up.</p></div>
-<p>Enabling tiling also let the compiler regroup forward messages and reorder backward work. The schedule model used here predicted the forward gain, yet it gave both plans <strong>the same steady-state backward time</strong>. In the traces, most of the extra time came near the end of each backward layer. To see why that difference was hard to predict, start with the wait the model did capture in forward.</p>
+<p>The compiler also regrouped forward messages and reordered backward work, so <a href="#fig1">Figure 1</a> compares two full schedules. The cost model predicted the forward gain but gave both plans <strong>the same steady-state backward time</strong>. To see why, start with the wait it did capture in forward.</p>
 </section>
 <section class="part" id="part2">
 <h2 id="sec2"><a href="#sec2" class="number" aria-label="Section 3">3</a><span>Forward pass: Modeling when the first tile can start</span></h2>
