@@ -264,6 +264,14 @@ summary{cursor:pointer;font-weight:550;color:#254b77}
 details[open] summary{margin-bottom:14px}
 @media screen and (max-width:680px){pre{padding:9px 7px}pre code{font-size:clamp(11px,3.46vw,14px)}}
 .architecture{margin:22px auto 26px}.architecture .chart{max-width:680px}
+.plan-pair{max-width:820px;margin:22px auto 26px}
+.plan-pair ul{display:grid;grid-template-columns:1fr 1fr;gap:20px 38px;list-style:none;padding:0;margin:0}
+.plan-pair li{display:flex;flex-direction:column;justify-content:space-between;gap:10px;margin:0;font-size:17px;line-height:1.5}
+.plan-pair strong{display:block;font-size:1.08em;margin-bottom:3px}
+.plan-pair svg{min-width:0;width:100%;max-width:416px;margin-inline:auto}
+.plan-pair svg g{font-family:"Hanken Grotesk",system-ui,Arial,sans-serif}
+.plan-pair figcaption{max-width:none}
+@media screen and (max-width:740px){.plan-pair ul{grid-template-columns:1fr}}
 @page{size:A4;margin:13mm 15mm}
 @media print{
 body{font:400 16px/1.39 "Hanken Grotesk",Arial,sans-serif;print-color-adjust:exact;-webkit-print-color-adjust:exact}
@@ -301,14 +309,14 @@ figure figcaption{font-size:13.2px;line-height:1.38}
 
 #part10 td:not(:first-child){min-width:0}
 .chart svg{height:auto}
-#intro,#part1,#part5,#part9{font-size:14.6px;line-height:1.33}
+#intro,#part5,#part9{font-size:14.6px;line-height:1.33}
 #intro h1{font-size:29px}#intro{line-height:1.29}#intro .meta{margin-bottom:12px}#intro #tldr{padding:7px 11px;margin:10px 0}#intro #tldr p{margin:0}#intro #background{margin:13px 0 9px}
-#intro p,#part1 p,#part1 ul,#part5 p,#part9 p{margin-bottom:9px}
-#part1 h2{font-size:22px}
-#part1 .withnote,#part1 figure,#part1 .measure{margin:10px 0}
-#part1 .withnote figure{margin:0}#part1 td,#part1 th{padding-block:3px}
+#intro p,#part5 p,#part9 p{margin-bottom:9px}
+#part1 .plan-pair li{font-size:16px}
+#part1 .plan-pair ul{column-gap:24px}
+#part1 .withnote:has(#fig1){break-before:page}
+#part2{font-size:15.5px;line-height:1.34}
 .architecture{margin:12px auto}.architecture .chart{width:88%}
-#part1 .chart{width:88%}
 #part2 p{margin-bottom:10px}#part2 .equation{margin-block:10px}
 #part5 .equation{margin-block:9px}
 #part5 .equation+.equation{margin-top:-6px}
@@ -333,9 +341,9 @@ details::details-content{display:block;content-visibility:visible}details summar
 <h1>From ILP to CUDA Streams<br>When Does Overlap Speed Up Distributed Training?</h1>
 <div class="meta"><div class="byline"><strong>Kaijian Wang</strong><small>Rice University · prev. Meta Superintelligence Labs, PyTorch Distributed</small></div>
 <span>21 min read &nbsp;·&nbsp; <a href="#references">References</a></span></div>
-<p>I’ve been exploring auto-parallelization for a while. This post grew out of a few problems that came up along the way. When you tune a distributed training job by hand, a GPU trace shows where the waits are. A compiler has to choose a plan before that trace exists.</p>
+<p>I’ve been exploring auto-parallelization for a while. Recently I compared two plans for the same training step. One hid more communication in the forward pass, then lost almost the entire gain in backward. Could a training compiler have predicted that from the plans alone?</p>
 <blockquote id="tldr">
-<p><strong>TL;DR</strong> One sharding strategy can yield many schedules with the same additive cost. To rank them, an auto-parallelizer needs to predict when each tile’s inputs arrive, when its stream is free to run it, and when another GPU can use the result.</p>
+<p><strong>TL;DR</strong> To rank schedules, track when each consumer has the data it needs and a free stream to use it. A GPU can compute on local rows while the rest arrive. A peer can start copying a gradient while the layer is still running.</p>
 </blockquote>
 <nav class="chapters" aria-label="Article outline"><a href="#background"><span>1–3</span>From sharding to overlap</a><span aria-hidden="true">→</span><a href="#sec3"><span>4–6</span>Following the gradients</a><span aria-hidden="true">→</span><a href="#sec6"><span>7–8</span>The wait between layers</a><span aria-hidden="true">→</span><a href="#summary"><span>9</span>Summary</a></nav>
 <h2 id="background"><a href="#background" class="number" aria-label="Section 1">1</a><span>Background</span></h2>
@@ -421,18 +429,90 @@ details::details-content{display:block;content-visibility:visible}details summar
 </g>
 </svg>
 </div></figure>
-<p>A good split for one operation can make the next one expensive. If each GPU computes a few attention heads, an operation that needs all the features of a token together must collect them. <strong>Auto-parallelization</strong> turns these local trade-offs into a search for a combination of layouts that works well across the whole training graph.</p>
-<p><a href="https://arxiv.org/abs/2611.08660">PyTorch AutoParallel</a> and <a href="https://arxiv.org/pdf/2201.12023#page=6">Alpa’s intra-operator planner</a> use an <strong>additive objective</strong>. The planner sums the costs of running the operations and converting layouts between them. A separate post will cover how <a href="https://github.com/meta-pytorch/autoparallel">meta-pytorch/autoparallel</a> generates sharding strategies and chooses a plan for the whole training graph.</p>
-<p>The chosen layouts determine which data has to move. <strong>Scheduling</strong> determines when it moves. In the <a href="https://arxiv.org/pdf/2611.08660#page=8">AutoParallel training stack</a>, the chosen layouts become a PyTorch program. As in <a href="https://arxiv.org/pdf/2411.00284#page=6">SimpleFSDP</a>, Inductor can group small collectives into buckets and reorder them around computation. Alpa delegates overlap scheduling to its <a href="https://github.com/alpa-projects/alpa/blob/main/alpa/shard_parallel/auto_sharding.py#L432-L445">XLA backend</a> when <a href="https://github.com/alpa-projects/alpa/blob/main/alpa/global_env.py#L79">enabled</a>.</p>
-<p>For example, fetching the next layer’s weights during the current layer can hide the transfer. Start the same fetch a little later and the next layer stalls. Both schedules have the same additive cost. A subtler opportunity arises when a computation can start while <em>its own inputs</em> are still arriving.</p>
+<p>A <strong>training compiler</strong> turns a training graph into a program for each GPU. For attention, it decides which heads each GPU computes, how to exchange results if the next operator needs all heads, and when that operator can start.</p>
+<p>The way a tensor is split or replicated across GPUs is its <strong>layout</strong>. In <strong>auto-parallelization</strong>, the compiler searches over combinations of layouts and uses a <strong>cost model</strong> to rank them without running each one. <a href="https://arxiv.org/abs/2611.08660">PyTorch AutoParallel</a> and <a href="https://arxiv.org/pdf/2201.12023#page=6">Alpa’s intra-operator planner</a> use an <strong>additive objective</strong>. They sum the estimated costs of running operators and converting layouts. A future post will cover how <a href="https://github.com/meta-pytorch/autoparallel">meta-pytorch/autoparallel</a> chooses sharding strategies.</p>
+<p>Once the layouts are fixed, the compiler still has to <strong>schedule</strong> the work. In the <a href="https://arxiv.org/pdf/2611.08660#page=8">AutoParallel training stack</a>, the chosen layouts become a PyTorch program. As in <a href="https://arxiv.org/pdf/2411.00284#page=6">SimpleFSDP</a>, Inductor can group small collectives into buckets and reorder them around computation. Alpa delegates overlap scheduling to its <a href="https://github.com/alpa-projects/alpa/blob/main/alpa/shard_parallel/auto_sharding.py#L432-L445">XLA backend</a> when <a href="https://github.com/alpa-projects/alpa/blob/main/alpa/global_env.py#L79">enabled</a>.</p>
+<p>A GPU can fetch the next layer’s weights while computing the current layer. Delay that fetch and the next layer may stall. Both schedules have the same additive cost. The same issue comes up within a layer when it can start computing while <em>its own inputs</em> are still arriving.</p>
 </section>
 <section class="part" id="part1">
 <h2 id="sec1"><a href="#sec1" class="number" aria-label="Section 2">2</a><span>Problem: A faster forward pass leaves step time nearly unchanged</span></h2>
-<p>Consider two <strong>execution plans</strong> for the same Llama 3 8B training step on 16 H100s. Both use the same sharding, but they schedule each GPU’s computations and transfers differently. To see how, look at the <strong>up projection</strong> in each layer’s feed-forward network (MLP).</p>
-<ul>
-<li><strong>Whole plan</strong> Each GPU waits for all the input rows it needs, then runs one matrix multiplication.</li>
-<li><strong>Tiled plan</strong> Each GPU starts computing on its local rows while the copy engine fetches the rest.</li>
+<p>Consider two <strong>execution plans</strong> for the same Llama 3 8B training step on 16 H100s. Both assign the same rows and weights to each GPU. One decision the compiler still has to make is when to start the <strong>up projection</strong> in each layer’s feed-forward network (MLP).</p>
+<figure id="plans" class="plan-pair">
+<ul role="list">
+<li><div><strong>Whole plan</strong> Each GPU waits for all the input rows it needs, then runs one matrix multiplication.</div>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 112" width="360" height="112" role="img" aria-labelledby="whole-title whole-desc">
+<title id="whole-title">Whole plan on GPU 0</title>
+<desc id="whole-desc">Block 0 is local. While the copy engine fetches blocks 1 through 7, the up projection waits. One matrix multiplication uses all eight blocks after the last copy ends.</desc>
+<defs>
+<pattern id="whole-wait" width="7" height="7" patternUnits="userSpaceOnUse"><rect width="7" height="7" fill="#eeede9"/><path d="M-1 1L1 -1M0 7L7 0M6 8L8 6" stroke="#cccac2"/></pattern>
+</defs>
+<g font-family="system-ui,Arial,sans-serif" font-size="13" font-weight="500" fill="#52514e" text-anchor="middle">
+<g text-anchor="end"><text x="58" y="25">Copy</text><text x="58" y="75">Compute</text></g>
+<g fill="#e3edf9" stroke="#2a78d6">
+<rect x="69" y="8" width="19" height="25" rx="2.5"/>
+<rect x="90" y="8" width="19" height="25" rx="2.5"/>
+<rect x="111" y="8" width="19" height="25" rx="2.5"/>
+<rect x="132" y="8" width="19" height="25" rx="2.5"/>
+<rect x="153" y="8" width="19" height="25" rx="2.5"/>
+<rect x="174" y="8" width="19" height="25" rx="2.5"/>
+<rect x="195" y="8" width="19" height="25" rx="2.5"/>
+</g>
+<text x="78.5 99.5 120.5 141.5 162.5 183.5 204.5" y="25" font-weight="600" fill="#205fa7">1234567</text>
+<path d="M218 20H232" stroke="#97968f"/>
+<text x="239" y="25" text-anchor="start">All rows ready</text>
+<path d="M214 35V55" stroke="#706f68" stroke-dasharray="3 2"/>
+<rect x="69" y="58" width="145" height="25" rx="2.5" fill="url(#whole-wait)" stroke="#babab1"/>
+<text x="141.5" y="75" fill="#393834" font-weight="600">Wait</text>
+<rect x="216" y="58" width="141" height="25" rx="2.5" fill="#def3e9" stroke="#1baf7a"/>
+<text x="286.5" y="75" fill="#087451" font-weight="600">All 8 blocks</text>
+<path d="M69 96V102M69 99H355M350 96L355 99L350 102" fill="none" stroke="#888780" stroke-linejoin="round"/>
+<text x="58" y="103" text-anchor="end" font-size="12">Time</text>
+</g>
+</svg>
+</li>
+<li><div><strong>Tiled plan</strong> Each GPU starts computing on its local rows while the copy engine fetches the rest.</div>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 112" width="360" height="112" role="img" aria-labelledby="tiled-title tiled-desc">
+<title id="tiled-title">Tiled plan on GPU 0</title>
+<desc id="tiled-desc">GPU 0 computes on its local block 0 while block 1 is in flight. Each blue copy unlocks the green multiplication with the same number. Only block 7 still needs computation after the last copy.</desc>
+<defs><marker id="tiled-next" viewBox="0 0 6 6" refX="6" refY="3" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#706f68"/></marker></defs>
+<g font-family="system-ui,Arial,sans-serif" font-size="13" font-weight="500" fill="#52514e" text-anchor="middle">
+<g text-anchor="end"><text x="58" y="25">Copy</text><text x="58" y="75">Compute</text></g>
+<g fill="#e3edf9" stroke="#2a78d6">
+<rect x="69" y="8" width="19" height="25" rx="2.5"/>
+<rect x="90" y="8" width="19" height="25" rx="2.5"/>
+<rect x="111" y="8" width="19" height="25" rx="2.5"/>
+<rect x="132" y="8" width="19" height="25" rx="2.5"/>
+<rect x="153" y="8" width="19" height="25" rx="2.5"/>
+<rect x="174" y="8" width="19" height="25" rx="2.5"/>
+<rect x="195" y="8" width="19" height="25" rx="2.5"/>
+</g>
+<text x="78.5 99.5 120.5 141.5 162.5 183.5 204.5" y="25" font-weight="600" fill="#205fa7">1234567</text>
+<path d="M218 20H232" stroke="#97968f"/>
+<text x="239" y="25" text-anchor="start">All rows ready</text>
+<g stroke="#706f68" marker-end="url(#tiled-next)">
+<path d="M78.5 35l21 20"/><path d="M99.5 35l21 20"/><path d="M120.5 35l21 20"/><path d="M141.5 35l21 20"/>
+<path d="M162.5 35l21 20"/><path d="M183.5 35l21 20"/><path d="M204.5 35l21 20"/>
+</g>
+<rect x="69" y="58" width="19" height="25" rx="2.5" fill="#087451" stroke="#087451"/>
+<text x="78.5" y="75" font-weight="600" fill="white">0</text>
+<g fill="#def3e9" stroke="#1baf7a">
+<rect x="90" y="58" width="19" height="25" rx="2.5"/>
+<rect x="111" y="58" width="19" height="25" rx="2.5"/>
+<rect x="132" y="58" width="19" height="25" rx="2.5"/>
+<rect x="153" y="58" width="19" height="25" rx="2.5"/>
+<rect x="174" y="58" width="19" height="25" rx="2.5"/>
+<rect x="195" y="58" width="19" height="25" rx="2.5"/>
+<rect x="216" y="58" width="19" height="25" rx="2.5"/>
+</g>
+<text x="99.5 120.5 141.5 162.5 183.5 204.5 225.5" y="75" font-weight="600" fill="#087451">1234567</text>
+<path d="M69 96V102M69 99H355M350 96L355 99L350 102" fill="none" stroke="#888780" stroke-linejoin="round"/>
+<text x="58" y="103" text-anchor="end" font-size="12">Time</text>
+</g>
+</svg>
+</li>
 </ul>
+<figcaption>Each number identifies a block of input rows. GPU 0 already has block 0. In the tiled plan it uses block 1 as soon as the copy finishes, while block 2 is in flight. Timing and copy order are illustrative.</figcaption>
+</figure>
 <p>Only the up projection is tiled in this comparison. It expands each token independently from 4,096 to 14,336 features, so each block of rows, or <em>tile</em>, can run as soon as its own inputs are ready.</p>
 <figure class="architecture" id="llama-up"><div class="chart"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="llama-up700-title llama-up700-desc" width="700" height="153" viewBox="0 0 700 153">
 <title id="llama-up700-title">Feed-forward network</title>
@@ -511,8 +591,10 @@ details::details-content{display:block;content-visibility:visible}details summar
 </g>
 </svg>
 </div></figure>
-<p>For this projection, each machine handled 8,192 of 16,384 tokens. Its eight GPUs split inputs by token and work by output channel. GPU 0 had <strong>1,024 local rows</strong> but had to produce <strong>1,792 channels for all 8,192 rows</strong>. Each of its seven peers sent 1,024 × 4,096 BF16 values, or 8 MiB.</p>
-<p>Both plans transferred the same 56 MiB to GPU 0. The whole plan ran one matrix multiplication (GEMM) over all 8,192 rows. The tiled plan ran eight GEMMs of 1,024 rows each. In a profiled replay, seven of the eight had finished on average by the time the last copy ended.</p>
+<p>Each machine handles 8,192 of the 16,384 tokens. Its eight GPUs split inputs by token and work by output channel. GPU 0 has <strong>1,024 local rows</strong> but must produce <strong>1,792 channels for all 8,192 rows</strong>. Each of its seven peers sends 1,024 × 4,096 BF16 values, or 8 MiB.</p>
+<p>Both plans move the same 56 MiB to GPU 0. The whole plan runs one matrix multiplication (GEMM) over all 8,192 rows. The tiled plan runs eight GEMMs of 1,024 rows each. The compiler has to decide whether the wait it can hide is worth the cost of running smaller GEMMs.</p>
+<p>The additive objective charges both plans for all seven copies. To rank <strong>schedules</strong> for a fixed layout, a compiler needs to estimate how much of that time GPU 0 spends waiting. One way to do this is to build a timeline like the ones above. Given estimated durations for the kernels and transfers, place each GEMM as soon as its inputs are ready and its CUDA stream is free.</p>
+<p>The cost model used in this example builds these timelines layer by layer to estimate total decoder time. It predicted a faster forward pass for the tiled plan and <strong>a tie in backward</strong>. Figure 1 shows the measurements.</p>
 <div class="withnote"><figure id="fig1"><div class="chart" tabindex="0" role="region" aria-label="Figure 1"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="step-title step-desc" width="756" height="234" viewBox="0 0 756 234">
 <title id="step-title">Step and phase times for the two 8B training plans</title>
 <desc id="step-desc">Nine measurements per plan. Forward times are lower with tiling and backward times are higher. Full-step observations overlap. The plans ran separately, whole first.</desc>
@@ -649,13 +731,13 @@ details::details-content{display:block;content-visibility:visible}details summar
 <circle cx="207.8" cy="118.1" r="3.9" fill="#eb6834" stroke="#f9f9f7" stroke-width="1.25"><title>Tiled · sample 8 · 237.377 ms</title></circle>
 <circle cx="231.2" cy="114.79" r="3.9" fill="#eb6834" stroke="#f9f9f7" stroke-width="1.25"><title>Tiled · sample 9 · 237.632 ms</title></circle>
 </g>
-<g id="step-legend" transform="translate(242 0)">
+<g id="step-legend" transform="translate(264 0)">
 <path d="M0 216L30 216" fill="none" stroke="#2a78d6" stroke-width="2" stroke-linejoin="round"/>
 <circle cx="15" cy="216" r="4" fill="#2a78d6" stroke="#f9f9f7" stroke-width="1.25"></circle>
-<text x="36" y="220" font-size="12.4" font-weight="400" fill="#52514e" text-anchor="start">Whole projection</text>
-<path d="M153 216L183 216" fill="none" stroke="#eb6834" stroke-width="2" stroke-linejoin="round" stroke-dasharray="4 3"/>
-<circle cx="168" cy="216" r="4" fill="#eb6834" stroke="#f9f9f7" stroke-width="1.25"></circle>
-<text x="189" y="220" font-size="12.4" font-weight="400" fill="#52514e" text-anchor="start">Tiling allowed</text>
+<text x="36" y="220" font-size="12.4" font-weight="400" fill="#52514e" text-anchor="start">Whole plan</text>
+<path d="M129 216L159 216" fill="none" stroke="#eb6834" stroke-width="2" stroke-linejoin="round" stroke-dasharray="4 3"/>
+<circle cx="144" cy="216" r="4" fill="#eb6834" stroke="#f9f9f7" stroke-width="1.25"></circle>
+<text x="165" y="220" font-size="12.4" font-weight="400" fill="#52514e" text-anchor="start">Tiled plan</text>
 </g>
 <text x="378" y="199" font-size="12.6" font-weight="400" fill="#52514e" text-anchor="middle">Two-step sample within each run</text>
 </g>
@@ -672,8 +754,8 @@ details::details-content{display:block;content-visibility:visible}details summar
 <thead>
 <tr>
 <th>Time in ms</th>
-<th>Whole projection</th>
-<th>Tiling allowed</th>
+<th>Whole plan</th>
+<th>Tiled plan</th>
 </tr>
 </thead>
 <tbody>
@@ -699,11 +781,13 @@ details::details-content{display:block;content-visibility:visible}details summar
 </tr>
 </tbody>
 </table></div><p class="note">Median ± sample standard deviation (SD) of nine two-step samples per plan after three warm-up pairs. Phase medians need not add up.</p></div>
-<p><a href="#fig1">Figure 1</a> compares two complete schedules. They also differ in how they group forward messages and order backward work. The cost model predicted the forward gain but gave both plans <strong>the same steady-state backward time</strong>. To see why, start with the wait it did capture in forward.</p>
+<p>The forward prediction held up. In a profiled replay of the tiled plan, seven of the eight GEMMs had finished on average by the time the last copy ended. But the tiled plan gave back almost all of that lead in backward. Why would backward change at all? These are two <strong>complete schedules</strong>. They also differ in how they group forward messages and order backward work.</p>
+<p>To see where the prediction went wrong, follow the data to its next consumer. Start in the <a href="#sec2">forward pass</a> with GPU 0’s first GEMM. In <a href="#sec3">backward</a>, one transfer feeds two gradients with different deadlines. We’ll trace how they compete for the compute stream and the <a href="#sec4">network</a>, then follow a wait across <a href="#sec5">CUDA streams</a> to the <a href="#sec6">next layer</a>.</p>
 </section>
 <section class="part" id="part2">
-<h2 id="sec2"><a href="#sec2" class="number" aria-label="Section 3">3</a><span>Forward pass: Modeling when the first tile can start</span></h2>
-<p>The placement objective alone charges the same amount for GPU 0’s seven copies in either schedule. In <a href="https://github.com/meta-pytorch/autoparallel">meta-pytorch/autoparallel</a>, a strategy specifies how each input and output of an operator is distributed across GPUs. <a href="https://arxiv.org/abs/2611.08660">DTensor rules</a> give the legal combinations for each ATen operator in the joint forward and backward graph.</p>
+<h2 id="sec2"><a href="#sec2" class="number" aria-label="Section 3">3</a><span>Forward pass: Estimating how much waiting tiling can hide</span></h2>
+<p>In the <a href="#plans">two timelines</a>, only the whole plan makes the first GEMM wait for the last copy. A layout tells the compiler <strong>where each row lives</strong>. Predicting the wait also requires knowing <strong>which rows each GEMM reads</strong>. To see the gap, look at how the planner scores a layout.</p>
+<p>In <a href="https://github.com/meta-pytorch/autoparallel">meta-pytorch/autoparallel</a>, a strategy specifies how each input and output of an operator is distributed across GPUs. <a href="https://arxiv.org/abs/2611.08660">DTensor rules</a> give the legal combinations for each ATen operator in the joint forward and backward graph.</p>
 <p>For example, split a GEMM’s reduction dimension across two GPUs. Each produces a partial sum (<code>Partial</code>). If the consumer needs the full result on both GPUs (<code>Replicate</code>), we can add the partial sums and give both GPUs a copy with an all-reduce. If each GPU needs only its own slice (<code>Shard</code>), a reduce-scatter can deliver just that slice. The cost of this edge depends on <strong>both endpoints</strong>.</p>
 <p>This is <strong>intra-operator strategy selection</strong>. <a href="https://arxiv.org/pdf/2201.12023#page=6">Alpa (§4.2)</a> formulates it as an integer linear program (ILP). <a href="https://arxiv.org/html/2611.08660v1#S4.SS3">AutoParallel (§4.3)</a> also describes an approximate solver based on message passing. The ILP makes the two costs explicit. Let the binary variable <i>x</i><sub>ui</sub> select strategy <i>i</i> for operator <i>u</i>. For each edge <i>u → v</i>, let <i>z</i><sub>uvij</sub> indicate that its endpoints chose strategies <i>i</i> and <i>j</i>. One way to encode this is</p>
 <div class="equation" role="math" aria-label="\sum_i x_{ui}=1,\qquad \sum_j z_{uvij}=x_{ui},\qquad \sum_i z_{uvij}=x_{vj}.">∑<sub>i</sub> x<sub>ui</sub> = 1, &emsp; ∑<sub>j</sub> z<sub>uvij</sub> = x<sub>ui</sub>, &emsp; ∑<sub>i</sub> z<sub>uvij</sub> = x<sub>vj</sub>.</div>
@@ -982,7 +1066,7 @@ details::details-content{display:block;content-visibility:visible}details summar
 <p>The left side is the extra compute time we pay for splitting. The right side is the most waiting we can remove. If the first GEMM runs out of work before the next block arrives, it can hide only <i>a</i> microseconds. If the transfer finishes first, we save at most <i>r</i>. And if the preceding layer hides the entire transfer, <i>r</i> is zero.</p>
 <p>With eight tiles on one stream, let <i>A</i><sub>i</sub> be the time all inputs to tile <i>i</i> are ready, and <i>F</i><sub>i−1</sub> the previous GEMM’s finish. The exposed wait before that tile is <strong>max(0, <i>A</i><sub>i</sub> − <i>F</i><sub>i−1</sub>)</strong>. If we benchmark every candidate with all inputs ready, we set every gap to zero and lose precisely the information that could make tiling worthwhile.</p>
 <p>The compute term is easy to get wrong. Without an exact timing for either GEMM shape, the model estimated <strong>162.7 µs</strong> for the whole projection and <strong>211.4 µs</strong> for the eight smaller ones combined. Tiling had to hide 48.7 µs of waiting to break even in that estimate. In the replays, which include contention, the kernel totals went the other way. They averaged <strong>198.9 ± 22.4 µs</strong> whole and <strong>183.5 ± 14.8 µs</strong> tiled over 16 GPUs × 32 layers (mean ± sample SD).</p>
-<p>The model ranked the forward schedules correctly despite getting the sign of the compute penalty wrong. It could do so because it knew when the first tile could start. Backward adds a complication. The very same rows can make one consumer ready while another still has to wait.</p>
+<p>The model ranked the forward schedules correctly even though it got the sign of the compute penalty wrong. The wait it expected to hide was large enough to cover that penalty. In backward, a single arrival can make one consumer ready while another still has to wait.</p>
 </section>
 <section class="part" id="part5">
 <h2 id="sec3"><a href="#sec3" class="number" aria-label="Section 4">4</a><span>Backward pass: Two gradients share one transfer</span></h2>
@@ -1919,7 +2003,7 @@ publish_dX_to_peers(comp)
 <p>Now include one peer copy of duration <i>c</i>, with an idle copy engine and negligible signaling overhead. The earliest the two paths can join is</p>
 <div class="equation" role="math" aria-label="T_{\mathrm{join}}=\max(t_x+c,t_o).">T<sub><span>join</span></sub> = <span>max</span>(t<sub>x</sub> + c, t<sub>o</sub>).</div>
 <p>Subtract the two. When <i>dX</i> is ready first, <i>t</i><sub>o</sub> − <i>t</i><sub>x</sub> of independent work remains to hide the copy. Whatever doesn’t fit is the <strong>residual wait</strong> from <a href="#sec2">Section 3</a>. In forward, the first reader was a GEMM on the same GPU. Here it’s a copy engine on another one.</p>
-<p>This explains the tie in the backward estimates. The cost model scheduled the peer copies at the start of the <em>following</em> layer. Both plans reached that boundary at the same modeled time, so their copies appeared to start together. Reducing each layer to one finish time erased the difference in when a peer could read <i>dX</i>.</p>
+<p>This explains the backward tie the cost model predicted in <a href="#sec1">Section 2</a>. The cost model scheduled the peer copies at the start of the <em>following</em> layer. Both plans reached that boundary at the same modeled time, so their copies appeared to start together. Reducing each layer to one finish time erased the difference in when a peer could read <i>dX</i>.</p>
 </section>
 <section class="part" id="part12">
 <h3>Back to the full step: Where the forward gain went</h3>
@@ -1965,7 +2049,7 @@ publish_dX_to_peers(comp)
 </section>
 <section class="part" id="part13">
 <h2 id="sec7"><a href="#sec7" class="number" aria-label="Section 8">8</a><span>Compiler design: Ranking schedules across layer boundaries</span></h2>
-<p>An additive objective gives an auto-parallelizer a useful first pass over a large space of tensor layouts, as <a href="https://arxiv.org/pdf/2611.08660#page=16">AutoParallel’s results</a> illustrate. The two 8B plans show what’s still open after that search. Both put the same data on the same GPUs, yet the order of work changed when another GPU could start using it.</p>
+<p>An additive objective can narrow the search over layouts, as <a href="https://arxiv.org/pdf/2611.08660#page=16">AutoParallel’s results</a> illustrate. The 8B comparison shows what the compiler still needs to rank schedules. In forward, the model knew when a tile could start reading its inputs. In backward, it lost track of when a peer could start reading a gradient.</p>
 <p>One way to preserve that distinction is to let each layer report <strong>when its outputs become visible to each peer</strong> alongside its local finish time. Suppose two schedules finish together, but one publishes a gradient earlier. If the receiving GPU’s copy engine is busy until both versions are ready, the schedules may still tie. If it’s free, that early publication can hide part of the copy. Keeping both schedules until the planner has considered the receiver lets it tell those cases apart.</p>
 <h2 id="summary"><a href="#summary" class="number" aria-label="Section 9">9</a><span>Summary</span></h2>
 <p>The two plans in <a href="#fig1">Figure 1</a> each got a head start. In forward, the tiled plan started the up projection while rows were still arriving. In backward, the whole plan let a peer start copying a gradient while an all-reduce was still running. Across the model, the tiled plan spent almost as much extra time at the ends of backward layers as it saved in the forward MLPs.</p>
