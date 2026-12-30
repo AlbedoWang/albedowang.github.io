@@ -346,9 +346,9 @@ details::details-content{display:block;content-visibility:visible}details summar
 <h1>From ILP to CUDA Streams<br>When Does Overlap Speed Up Distributed Training?</h1>
 <div class="meta"><div class="byline"><strong>Kaijian Wang</strong><small>Rice University · prev. Meta Superintelligence Labs, PyTorch Distributed</small></div>
 <span>21 min read &nbsp;·&nbsp; <a href="#references">References</a></span></div>
-<p>I’ve been exploring auto-parallelization for a while. Recently I compared two ways to run the same training step. Each GPU held the same shards in both runs. One plan finished forward earlier, then gave up almost its entire lead in backward. This post follows the data through both plans to see where overlap helped and what a training compiler could learn from the difference.</p>
+<p>I’ve been exploring auto-parallelization for a while. Recently, I used an auto-parallelizing compiler I built to compare two ways to run the same training step. Each GPU held the same shards in both runs. One plan finished forward earlier, then gave up almost its entire lead in backward. This post follows the data through both plans to see where overlap helped and what a training compiler could learn from the difference.</p>
 <blockquote id="tldr">
-<p><strong>TL;DR</strong> Start with the rows already on the GPU. A matrix multiply can use them while more arrive. A peer can fetch a gradient while the sender finishes a reduction. To see how much time that saves, follow both branches to the first operation that needs them together.</p>
+<p><strong>TL;DR</strong> If earlier kernels already cover most of a transfer, only the remaining wait can offset the overhead of tiling. In backward, delaying a weight-gradient reduction can shorten the step. Sending the input gradient first lets the next computation start sooner and hide the reduction.</p>
 </blockquote>
 <nav class="chapters" aria-label="Article outline"><a href="#background"><span>1–3</span>Two execution plans</a><span aria-hidden="true">→</span><a href="#sec3"><span>4–6</span>Gradients and queues</a><span aria-hidden="true">→</span><a href="#sec6"><span>7–8</span>The handoff between layers</a><span aria-hidden="true">→</span><a href="#summary"><span>9</span>Summary</a></nav>
 <h2 id="background"><a href="#background" class="number" aria-label="Section 1">1</a><span>Background</span></h2>
