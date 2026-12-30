@@ -159,8 +159,8 @@ h1{margin:0 0 18px;font-size:clamp(29px,4vw,38px);letter-spacing:-.021em;line-he
 h2{font-size:27px;display:flex;align-items:baseline;gap:11px;margin:62px 0 15px}
 h2 .number{color:var(--link);text-decoration:none}
 h3{font-size:20px;letter-spacing:-.01em;margin:34px 0 9px}
-p,ol{margin:0 0 16px;text-wrap:pretty}
-ol{padding-left:23px}li+li{margin-top:8px}
+p,ol,ul{margin:0 0 16px;text-wrap:pretty}
+ol,ul{padding-left:23px}li+li{margin-top:8px}
 h2,h3,figure{scroll-margin-top:28px}
 figure{margin:28px auto 34px}
 .chart{max-width:710px;margin-inline:auto}
@@ -303,7 +303,7 @@ figure figcaption{font-size:13.2px;line-height:1.38}
 .chart svg{height:auto}
 #intro,#part1,#part5,#part9{font-size:14.6px;line-height:1.33}
 #intro h1{font-size:29px}#intro{line-height:1.29}#intro .meta{margin-bottom:12px}#intro #tldr{padding:7px 11px;margin:10px 0}#intro #tldr p{margin:0}#intro #background{margin:13px 0 9px}
-#intro p,#part1 p,#part5 p,#part9 p{margin-bottom:9px}
+#intro p,#part1 p,#part1 ul,#part5 p,#part9 p{margin-bottom:9px}
 #part1 h2{font-size:22px}
 #part1 .withnote,#part1 figure,#part1 .measure{margin:10px 0}
 #part1 .withnote figure{margin:0}#part1 td,#part1 th{padding-block:3px}
@@ -429,7 +429,11 @@ details::details-content{display:block;content-visibility:visible}details summar
 <section class="part" id="part1">
 <h2 id="sec1"><a href="#sec1" class="number" aria-label="Section 2">2</a><span>Problem: A faster forward pass leaves step time nearly unchanged</span></h2>
 <p>To see whether starting early helps, we used a prototype compiler to generate two <strong>execution plans</strong> for the same Llama 3 8B training step on 16 H100s. Each plan tells every GPU which computations and transfers to run and in what order, from the forward pass through the optimizer update.</p>
-<p>For the <strong>whole plan</strong>, the compiler scheduled each GPU’s share of an operation as a single unit. It then kept the sharding fixed and searched again, this time allowing smaller blocks of work, or <em>tiles</em>. In the <strong>tiled plan</strong>, it chose to split only the <strong>up projection</strong> in each layer’s feed-forward network (MLP). This projection expands each token independently from 4,096 to 14,336 features.</p>
+<ul>
+<li><strong>Whole plan</strong> The compiler scheduled each GPU’s share of an operation as a single unit.</li>
+<li><strong>Tiled plan</strong> The compiler searched again with the same sharding, allowing smaller units called <em>tiles</em>.</li>
+</ul>
+<p>The compiler chose to split only the <strong>up projection</strong> in each layer’s feed-forward network (MLP). This projection expands each token independently from 4,096 to 14,336 features.</p>
 <figure class="architecture" id="llama-up"><div class="chart"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="llama-up700-title llama-up700-desc" width="700" height="153" viewBox="0 0 700 153">
 <title id="llama-up700-title">Feed-forward network</title>
 <desc id="llama-up700-desc">The same 4,096 input features feed two projections. The up projection produces 14,336 features. SiLU applied to the gate projection scales them element by element. The down projection returns 4,096 features.</desc>
