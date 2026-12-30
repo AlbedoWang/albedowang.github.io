@@ -428,12 +428,12 @@ details::details-content{display:block;content-visibility:visible}details summar
 </section>
 <section class="part" id="part1">
 <h2 id="sec1"><a href="#sec1" class="number" aria-label="Section 2">2</a><span>Problem: A faster forward pass leaves step time nearly unchanged</span></h2>
-<p>To see whether starting early helps, we used a prototype compiler to generate two <strong>execution plans</strong> for the same Llama 3 8B training step on 16 H100s. Each plan tells every GPU which computations and transfers to run and in what order, from the forward pass through the optimizer update.</p>
+<p>Consider two <strong>execution plans</strong> for the same Llama 3 8B training step on 16 H100s. Both use the same sharding, but they schedule each GPU’s computations and transfers differently. To see how, look at the <strong>up projection</strong> in each layer’s feed-forward network (MLP).</p>
 <ul>
-<li><strong>Whole plan</strong> The compiler scheduled each GPU’s share of an operation as a single unit.</li>
-<li><strong>Tiled plan</strong> The compiler searched again with the same sharding, allowing smaller units called <em>tiles</em>.</li>
+<li><strong>Whole plan</strong> Each GPU waits for all the input rows it needs, then runs one matrix multiplication.</li>
+<li><strong>Tiled plan</strong> Each GPU starts computing on its local rows while the copy engine fetches the rest.</li>
 </ul>
-<p>The compiler chose to split only the <strong>up projection</strong> in each layer’s feed-forward network (MLP). This projection expands each token independently from 4,096 to 14,336 features.</p>
+<p>Only the up projection is tiled in this comparison. It expands each token independently from 4,096 to 14,336 features, so each block of rows, or <em>tile</em>, can run as soon as its own inputs are ready.</p>
 <figure class="architecture" id="llama-up"><div class="chart"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="llama-up700-title llama-up700-desc" width="700" height="153" viewBox="0 0 700 153">
 <title id="llama-up700-title">Feed-forward network</title>
 <desc id="llama-up700-desc">The same 4,096 input features feed two projections. The up projection produces 14,336 features. SiLU applied to the gate projection scales them element by element. The down projection returns 4,096 features.</desc>
@@ -512,7 +512,7 @@ details::details-content{display:block;content-visibility:visible}details summar
 </svg>
 </div></figure>
 <p>For this projection, each machine handled 8,192 of 16,384 tokens. Its eight GPUs split inputs by token and work by output channel. GPU 0 had <strong>1,024 local rows</strong> but had to produce <strong>1,792 channels for all 8,192 rows</strong>. Each of its seven peers sent 1,024 × 4,096 BF16 values, or 8 MiB.</p>
-<p>In the whole plan, GPU 0 waited for all 56 MiB and ran one matrix multiplication (GEMM). In the tiled plan, it ran eight GEMMs of 1,024 rows each, starting with its local rows while the copy engine fetched the rest. In a profiled replay, seven GEMMs had finished on average when the last copy ended.</p>
+<p>Both plans transferred the same 56 MiB to GPU 0. The whole plan ran one matrix multiplication (GEMM) over all 8,192 rows. The tiled plan ran eight GEMMs of 1,024 rows each. In a profiled replay, seven of the eight had finished on average by the time the last copy ended.</p>
 <div class="withnote"><figure id="fig1"><div class="chart" tabindex="0" role="region" aria-label="Figure 1"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="step-title step-desc" width="756" height="234" viewBox="0 0 756 234">
 <title id="step-title">Step and phase times for the two 8B training plans</title>
 <desc id="step-desc">Nine measurements per plan. Forward times are lower with tiling and backward times are higher. Full-step observations overlap. The plans ran separately, whole first.</desc>
@@ -699,7 +699,7 @@ details::details-content{display:block;content-visibility:visible}details summar
 </tr>
 </tbody>
 </table></div><p class="note">Median ± sample standard deviation (SD) of nine two-step samples per plan after three warm-up pairs. Phase medians need not add up.</p></div>
-<p>The compiler also regrouped forward messages and reordered backward work, so <a href="#fig1">Figure 1</a> compares two full schedules. The cost model predicted the forward gain but gave both plans <strong>the same steady-state backward time</strong>. To see why, start with the wait it did capture in forward.</p>
+<p><a href="#fig1">Figure 1</a> compares two complete schedules. They also differ in how they group forward messages and order backward work. The cost model predicted the forward gain but gave both plans <strong>the same steady-state backward time</strong>. To see why, start with the wait it did capture in forward.</p>
 </section>
 <section class="part" id="part2">
 <h2 id="sec2"><a href="#sec2" class="number" aria-label="Section 3">3</a><span>Forward pass: Modeling when the first tile can start</span></h2>
@@ -1178,7 +1178,7 @@ details::details-content{display:block;content-visibility:visible}details summar
 </section>
 <section class="part" id="tile-order">
 <h3>Compute queue: A ready tile waits for a weight gradient</h3>
-<p>A single-machine Llama 3 70B run makes the difference between <em>ready</em> and <em>running</em> particularly clear. In this trace the compiler split the output projection’s <i>dX</i> into the four tiles in <a href="#fig5">Figure 5</a> and scheduled <strong>work from another branch</strong> between them. The trace lets us follow both branches on the same GPU’s clock.</p>
+<p>A single-machine Llama 3 70B run makes the difference between <em>ready</em> and <em>running</em> particularly clear. In this trace, four GEMMs compute the output projection’s <i>dX</i>, one for each tile in <a href="#fig5">Figure 5</a>. The GPU runs <strong>work from another branch</strong> between them, so we can follow both branches on the same clock.</p>
 <p>On GPU 6 the seven incoming pieces of <i>U</i> and the local piece feed a single weight-gradient GEMM. The input gradient splits into four 4,096-row tiles, P0 through P3. P3 can start with the local piece and one arrival. While the remaining pieces travel, the GPU can work on a different branch. The MLP has already passed its input gradient back toward attention. Its gate and down projections can finish computing their weight gradients later.</p>
 <div class="withnote"><figure id="trace70"><div class="chart"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="05-arrivals-title 05-arrivals-desc" width="746" height="207" viewBox="0 0 746 207">
 <title id="05-arrivals-title">What ran between projection blocks</title>
@@ -1292,7 +1292,7 @@ details::details-content{display:block;content-visibility:visible}details summar
 <section class="part" id="part6">
 <h2 id="sec4"><a href="#sec4" class="number" aria-label="Section 5">5</a><span>Network queue: Why the input gradient goes first</span></h2>
 <p><a href="#fig6">Figure 6</a> follows GPU 0 in the first backward layer of the <strong>8B whole plan</strong>. Here the attention output projection uses one GEMM per GPU for <i>dX</i> and one for <i>dW</i>, with no further tiling. The two gradients compete for the same cross-machine link.</p>
-<p>Across machines, the compiler splits the output projection <strong>by token</strong> and attention <strong>by query head</strong>. Each machine computes <i>dX</i> for half the tokens and all the heads. To run attention backward, it needs all the tokens for its half of the heads. The machines exchange the missing slices of <i>dX</i>. For <i>dW</i>, each machine sums over its own tokens and an all-reduce combines the two partial sums.</p>
+<p>The two machines divide the output projection <strong>by token</strong> and attention <strong>by query head</strong>. Each machine computes <i>dX</i> for half the tokens and all the heads. To run attention backward, it needs all the tokens for its half of the heads. The machines exchange the missing slices of <i>dX</i>. For <i>dW</i>, each machine sums over its own tokens and an all-reduce combines the two partial sums.</p>
 <figure id="fig6"><div class="chart" tabindex="0" role="region" aria-label="Figure 6"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="backward-window700-title backward-window700-desc" width="700" height="213" viewBox="0 0 700 213">
 <title id="backward-window700-title">Attention backward, GPU 0</title>
 <desc id="backward-window700-desc">The input gradient exchange occupies the network queue when the weight gradient is ready. The weight gradient all-reduce overlaps FlashAttention backward on a different stream.</desc>
