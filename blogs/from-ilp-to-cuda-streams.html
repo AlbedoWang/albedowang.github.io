@@ -346,11 +346,11 @@ details::details-content{display:block;content-visibility:visible}details summar
 <h1>From ILP to CUDA Streams<br>When Does Overlap Speed Up Distributed Training?</h1>
 <div class="meta"><div class="byline"><strong>Kaijian Wang</strong><small>Rice University · prev. Meta Superintelligence Labs, PyTorch Distributed</small></div>
 <span>21 min read &nbsp;·&nbsp; <a href="#references">References</a></span></div>
-<p>I’ve been exploring auto-parallelization for a while. In a recent comparison, a compiler’s cost model correctly picked the training plan with the faster forward pass. It predicted a tie in backward. On the GPUs, the extra time in backward wiped out almost the entire gain. What did the model see in one direction that it missed in the other?</p>
+<p>I’ve been exploring auto-parallelization for a while. Recently I compared two ways to run the same training step. Each GPU held the same shards in both runs. One plan finished forward earlier, then gave up almost its entire lead in backward. This post follows the data through both plans to see where overlap helped and what a training compiler could learn from the difference.</p>
 <blockquote id="tldr">
-<p><strong>TL;DR</strong> A transfer can finish earlier without making training faster. To compare schedules, find the first operation that can use the data, check whether it can run, then follow the result until the parallel paths meet. In backward, that can take you across GPUs and into the next layer.</p>
+<p><strong>TL;DR</strong> Start with the rows already on the GPU. A matrix multiply can use them while more arrive. A peer can fetch a gradient while the sender finishes a reduction. To see how much time that saves, follow both branches to the first operation that needs them together.</p>
 </blockquote>
-<nav class="chapters" aria-label="Article outline"><a href="#background"><span>1–3</span>The forward prediction</a><span aria-hidden="true">→</span><a href="#sec3"><span>4–6</span>The backward queues</a><span aria-hidden="true">→</span><a href="#sec6"><span>7–8</span>The missing handoff</a><span aria-hidden="true">→</span><a href="#summary"><span>9</span>Summary</a></nav>
+<nav class="chapters" aria-label="Article outline"><a href="#background"><span>1–3</span>Two execution plans</a><span aria-hidden="true">→</span><a href="#sec3"><span>4–6</span>Gradients and queues</a><span aria-hidden="true">→</span><a href="#sec6"><span>7–8</span>The handoff between layers</a><span aria-hidden="true">→</span><a href="#summary"><span>9</span>Summary</a></nav>
 <h2 id="background"><a href="#background" class="number" aria-label="Section 1">1</a><span>Background</span></h2>
 <p>Suppose your training job fits on one machine and you get a second one. To train the same model on the same batch faster, you can divide the examples, split the model itself, or do both. Each choice changes what the GPUs need from one another.</p>
 <p>With <a href="https://docs.pytorch.org/docs/stable/notes/ddp.html">data parallelism</a>, each GPU runs a copy of the model on different examples. The GPUs combine their gradients before updating the weights so that every copy stays in sync. When those copies take up too much memory, <a href="https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html">fully sharded data parallelism (FSDP)</a> splits the weights, gradients and optimizer state among GPUs. Each GPU now has to fetch the missing weights before it can compute a layer.</p>
@@ -435,9 +435,9 @@ details::details-content{display:block;content-visibility:visible}details summar
 </svg>
 </div></figure>
 <p>A <strong>training compiler</strong> turns a training graph into a program for each GPU. Suppose it splits attention by head. If the next operator needs all the heads for one token, the GPUs have to exchange results. A cheap way to run one operator can make its neighbor expensive.</p>
-<p>A tensor’s <strong>layout</strong> specifies which pieces each GPU holds. <strong>Auto-parallelization</strong> searches for layouts that work well together. A <strong>cost model</strong> lets the compiler compare candidates without running each one. <a href="https://arxiv.org/abs/2611.08660">PyTorch AutoParallel</a> and <a href="https://arxiv.org/pdf/2201.12023#page=6">Alpa’s intra-operator planner</a> rank layouts with an <strong>additive objective</strong>. They sum the estimated costs of operators and layout conversions. A future post will cover how <a href="https://github.com/meta-pytorch/autoparallel">meta-pytorch/autoparallel</a> chooses sharding strategies.</p>
+<p>A tensor’s <strong>layout</strong> specifies which pieces each GPU holds. <strong>Auto-parallelization</strong> searches for layouts that work well together. <a href="https://arxiv.org/abs/2611.08660">PyTorch AutoParallel</a> and <a href="https://arxiv.org/pdf/2201.12023#page=6">Alpa’s intra-operator planner</a> use an <strong>additive objective</strong> for this choice. They sum the estimated costs of operators and layout conversions. A future post will cover how <a href="https://github.com/meta-pytorch/autoparallel">meta-pytorch/autoparallel</a> chooses sharding strategies.</p>
 <p>Once the layouts are fixed, the compiler still has to <strong>schedule</strong> the work. In the <a href="https://arxiv.org/pdf/2611.08660#page=8">AutoParallel training stack</a>, the chosen layouts become a PyTorch program. As in <a href="https://arxiv.org/pdf/2411.00284#page=6">SimpleFSDP</a>, Inductor can group small collectives into buckets and reorder them around computation. Alpa delegates overlap scheduling to its <a href="https://github.com/alpa-projects/alpa/blob/main/alpa/shard_parallel/auto_sharding.py#L432-L445">XLA backend</a> when <a href="https://github.com/alpa-projects/alpa/blob/main/alpa/global_env.py#L79">enabled</a>.</p>
-<p>Consider fetching the next layer’s weights during the current layer. Moving the fetch earlier costs the same in that sum, yet it can spare the next layer a wait. The same opportunity exists <em>inside</em> a matrix multiplication if the GPU can start with the rows it already has.</p>
+<p>Consider fetching the next layer’s weights while the current layer runs. Moving the fetch earlier leaves the sum unchanged, yet it can spare the next layer a wait. The same question arises <em>inside</em> a layer when a GPU has some of the input to a matrix multiplication and is still waiting for the rest.</p>
 </section>
 <section class="part" id="part1">
 <h2 id="sec1"><a href="#sec1" class="number" aria-label="Section 2">2</a><span>Problem: A faster forward pass leaves step time nearly unchanged</span></h2>
@@ -518,7 +518,7 @@ details::details-content{display:block;content-visibility:visible}details summar
 </ul>
 <figcaption>Each number identifies a block of input rows. GPU 0 already has block 0. In the tiled plan it uses block 1 as soon as the copy finishes, while block 2 is in flight. Timing and copy order are illustrative.</figcaption>
 </figure>
-<p>The up projection expands each token independently from 4,096 to 14,336 features. A block of rows, or <em>tile</em>, can run without the other rows. Both plans then multiply the up and gate outputs together. That’s the first place to check whether the early start paid off.</p>
+<p>The up projection expands each token independently from 4,096 to 14,336 features. A block of rows, or <em>tile</em>, can run without the other rows. A second projection, the <strong>gate</strong>, reads the same input. The two branches meet in an elementwise product that feeds the <strong>down projection</strong>. If the gate runs late, it can erase the up projection’s entire lead.</p>
 <figure class="architecture" id="llama-up"><div class="chart"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="llama-up700-title llama-up700-desc" width="700" height="153" viewBox="0 0 700 153">
 <title id="llama-up700-title">Feed-forward network</title>
 <desc id="llama-up700-desc">The same 4,096 input features feed two projections. The up projection produces 14,336 features. SiLU applied to the gate projection scales them element by element. The down projection returns 4,096 features.</desc>
@@ -597,9 +597,8 @@ details::details-content{display:block;content-visibility:visible}details summar
 </svg>
 </div></figure>
 <p>Each machine handles 8,192 of the 16,384 tokens. Its eight GPUs split inputs by token and work by output channel. GPU 0 has <strong>1,024 local rows</strong> but must produce <strong>1,792 channels for all 8,192 rows</strong>. Each of its seven peers sends 1,024 × 4,096 BF16 values, or 8 MiB.</p>
-<p>Both plans move 56 MiB to GPU 0. The whole plan runs one matrix multiplication (GEMM) over 8,192 rows. The tiled plan runs eight GEMMs of 1,024 rows each. Only the up projection is tiled. The plans also group forward messages differently and reorder work in backward.</p>
-<p>The compiler needs to decide whether the time it can save waiting for rows outweighs any extra cost of running smaller GEMMs. The layout objective charges both plans for the same seven copies. It tells us nothing about how long GPU 0 waits.</p>
-<p>To compare the plans, the <strong>schedule cost model</strong> in this example builds a timeline from estimated kernel and transfer times. It starts work once the required data and stream are available, then combines the layer times to estimate total decoder time. It predicted a faster forward pass for the tiled plan and <strong>a tie in backward</strong>. <a href="#fig1">Figure 1</a> shows the measurements.</p>
+<p>Both plans move 56 MiB to GPU 0. The whole plan runs one matrix multiplication (GEMM) over 8,192 rows. The tiled plan runs eight GEMMs of 1,024 rows each. Only the up projection is tiled.</p>
+<p>The names describe the forward pass. The plans also group some messages differently and put a network wait in different places during backward. <a href="#fig1">Figure 1</a> compares the full plans, including those choices.</p>
 <div class="withnote"><figure id="fig1"><div class="chart" tabindex="0" role="region" aria-label="Figure 1"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="step-title step-desc" width="756" height="234" viewBox="0 0 756 234">
 <title id="step-title">Step and phase times for the two 8B training plans</title>
 <desc id="step-desc">Nine measurements per plan. Forward times are lower with tiling and backward times are higher. Full-step observations overlap. The plans ran separately, whole first.</desc>
@@ -786,26 +785,24 @@ details::details-content{display:block;content-visibility:visible}details summar
 </tr>
 </tbody>
 </table></div><p class="note">Median ± sample standard deviation (SD) of nine two-step samples per plan after three warm-up pairs. Phase medians need not add up.</p></div>
-<p>The forward ranking held up. In backward, the tiled plan lost almost all of its lead. The two plans made a separate choice here about when to wait for the network. In the whole plan, a GPU could compute the gradient needed by the preceding layer while the network combined a weight gradient for the optimizer. The tiled plan put the wait for that reduction ahead of the computation.</p>
-<p>The surprise is that <strong>the cost model knew about this wait</strong>. It expected the whole plan to produce the gradient sooner. What it missed was that a peer could start copying those rows while the rest of the layer was still running.</p>
-<p>The difference comes down to where the model stopped the clock. In <a href="#sec2">forward</a>, we can check its prediction at the first kernel that needs both projections. In <a href="#sec3">backward</a>, we’ll follow the gradients through the <a href="#sec4">network queue</a> and across <a href="#sec5">CUDA streams</a> to the <a href="#sec6">peer copy</a> that crosses the layer boundary.</p>
+<p>The tiled plan took <strong>5.8 ms less</strong> in forward at the median and <strong>5.0 ms more</strong> in backward. The forward split didn’t require a change in backward. But near the end of each block, the plans made a different choice. The whole plan let peers fetch a gradient while a weight reduction was still running. The tiled plan waited for that reduction before computing the gradient.</p>
+<p>We can examine the two choices separately. In <a href="#sec2">forward</a>, follow the rows to the point where the up and gate projections meet. In <a href="#sec3">backward</a>, follow the two kinds of gradients through the compute queue, the <a href="#sec4">network queue</a> and the <a href="#sec5">CUDA streams</a> to see what held up the <a href="#sec6">next layer</a>.</p>
 </section>
 <section class="part" id="part2">
-<h2 id="sec2"><a href="#sec2" class="number" aria-label="Section 3">3</a><span>Forward pass: Why the model favored smaller GEMMs</span></h2>
-<p>The model predicted that tiling would save <strong>185.0 µs of waiting</strong> at a cost of <strong>48.7 µs of extra computation</strong>. On GPU 0, start the clock when the local rows are ready. Stop when the next kernel can multiply the up and gate outputs.</p>
-<div class="measure"><div class="scroll" tabindex="0" role="region" aria-label="Modeled forward time"><table>
-<thead><tr><th>Estimate, µs</th><th>Whole plan</th><th>Tiled plan</th></tr></thead>
+<h2 id="sec2"><a href="#sec2" class="number" aria-label="Section 3">3</a><span>Forward pass: Starting before the last copy arrives</span></h2>
+<p>In the <a href="#plans">whole plan</a>, the up projection waits for all eight blocks. The tiled plan can start with the 1,024 local rows. Across 16 GPUs and 32 layers, it finished seven of its eight GEMMs before the last input copy ended in <strong>511 of 512</strong> cases.</p>
+<div class="measure"><div class="scroll" tabindex="0" role="region" aria-label="Forward pass on each GPU"><table>
+<thead><tr><th>Time in µs</th><th>Whole plan</th><th>Tiled plan</th></tr></thead>
 <tbody>
-<tr><td>Up projection</td><td>162.7</td><td>211.4</td></tr>
-<tr><td>Gate projection</td><td>162.7</td><td>162.7</td></tr>
-<tr><td>Compute stream idle</td><td>207.4</td><td>22.4</td></tr>
-<tr><td><strong>Time until both finish</strong></td><td><strong>532.8</strong></td><td><strong>396.5</strong></td></tr>
+<tr><td>First up GEMM starts</td><td>345.8 <span class="sd">± 34.2</span></td><td>56.7 <span class="sd">± 9.1</span></td></tr>
+<tr><td>Last input copy ends</td><td>331.0 <span class="sd">± 33.2</span></td><td>352.0 <span class="sd">± 32.5</span></td></tr>
+<tr><td><strong>Down GEMM starts</strong></td><td><strong>803.0 <span class="sd">± 53.2</span></strong></td><td><strong>634.9 <span class="sd">± 49.3</span></strong></td></tr>
 </tbody></table></div>
-<p class="note">GPU 0, one steady-state layer. Estimated queue times for the plans in <a href="#fig1">Figure 1</a>.</p></div>
-<p>In the <a href="#plans">whole plan</a>, the stream waits for the last copy. In the tiled schedule it runs seven tiles while rows arrive, then the gate projection, then the last tile. That leaves the tiled plan <strong>136.3 µs ahead</strong> when the two branches meet.</p>
-<h3>What the layout objective leaves out</h3>
-<p><strong>Drop the idle time from the table and the ranking flips.</strong> A layout search can price every copy correctly and still miss that row. In <a href="https://github.com/meta-pytorch/autoparallel">meta-pytorch/autoparallel</a>, <a href="https://arxiv.org/abs/2611.08660">DTensor rules</a> specify the legal input and output layouts for each ATen operator.</p>
-<p>An edge cost depends on <strong>both endpoints</strong>. A GEMM split along its reduction axis produces partial sums. An all-reduce gives each consumer the full result. A reduce-scatter gives each a shard.</p>
+<p class="note">Nsight Systems replays of the plans in <a href="#fig1">Figure 1</a>. Time zero is the end of the reduce-scatter that delivers each GPU’s share of the attention output. Mean ± sample SD across all 512 observations per plan.</p></div>
+<p>The first up GEMM started <strong>289 µs earlier</strong> on average, even though the last copy finished <strong>21 µs later</strong>. By the time the down projection could use both branches, <strong>168 µs</strong> of the lead remained.</p>
+<h3>The same layout admits both schedules</h3>
+<p>For auto-parallelization, the puzzle is that the first GEMM moved by hundreds of microseconds without a single row changing owners. In <a href="https://github.com/meta-pytorch/autoparallel">meta-pytorch/autoparallel</a>, <a href="https://arxiv.org/abs/2611.08660">DTensor rules</a> specify legal input and output layouts for each ATen operator. The up projection uses the same layouts in both plans.</p>
+<p>Each edge connects a producer to a consumer. Its communication cost depends on <strong>both endpoints</strong>. A GEMM split along its reduction axis produces partial sums. An all-reduce gives each consumer the full result. A reduce-scatter gives each a shard.</p>
 <p><a href="https://arxiv.org/pdf/2201.12023#page=6">Alpa</a> expresses this <strong>intra-operator strategy selection</strong> as an integer linear program (ILP). <a href="https://arxiv.org/html/2611.08660v1#S4.SS3">AutoParallel</a> also describes a message-passing solver. Let binary <i>x</i><sub>ui</sub> select strategy <i>i</i> for operator <i>u</i>. Nonnegative <i>z</i><sub>uvij</sub> selects the corresponding pair on edge <i>u → v</i>.</p>
 <div class="equation" role="math" aria-label="\sum_i x_{ui}=1,\qquad \sum_j z_{uvij}=x_{ui},\qquad \sum_i z_{uvij}=x_{vj}.">∑<sub>i</sub> x<sub>ui</sub> = 1, &emsp; ∑<sub>j</sub> z<sub>uvij</sub> = x<sub>ui</sub>, &emsp; ∑<sub>i</sub> z<sub>uvij</sub> = x<sub>vj</sub>.</div>
 <figure id="fig2"><div class="chart" tabindex="0" role="region" aria-label="Figure 2"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="01-strategy-title 01-strategy-desc" width="640" height="157" viewBox="0 0 640 157">
@@ -873,15 +870,15 @@ details::details-content{display:block;content-visibility:visible}details summar
 </svg>
 </div><figcaption><b>Figure 2. Choosing a redistribution cost.</b> The producer selects a row and the consumer a column. With nonnegative pair variables, only the entry at their intersection can be nonzero.</figcaption></figure>
 <p>With execution costs <i>c</i> and layout conversion costs <i>r</i>, the objective is</p>
-<div class="withnote"><div class="equation" role="math" aria-label="\min_{x,z}\quad \sum_{u,i} c_{ui}x_{ui} + \sum_{u\to v,\,i,j} r_{uvij} z_{uvij}."><span>min</span><sub>x,z</sub> &ensp; ∑<sub>u,i</sub> c<sub>ui</sub> x<sub>ui</sub> &nbsp;+&nbsp; ∑<sub>u→v, i,j</sub> r<sub>uvij</sub> z<sub>uvij</sub>.</div><aside class="right">The ILP selects layouts. The estimates above come from a separate schedule model.</aside></div>
-<p>With the layouts fixed, neither sum tells us how much of the copy interval GPU 0 spends waiting.</p>
+<div class="equation" role="math" aria-label="\min_{x,z}\quad \sum_{u,i} c_{ui}x_{ui} + \sum_{u\to v,\,i,j} r_{uvij} z_{uvij}."><span>min</span><sub>x,z</sub> &ensp; ∑<sub>u,i</sub> c<sub>ui</sub> x<sub>ui</sub> &nbsp;+&nbsp; ∑<sub>u→v, i,j</sub> r<sub>uvij</sub> z<sub>uvij</sub>.</div>
+<p>The seven copies contribute the same amount to the second sum in both plans. Even with separate timings for each GEMM shape in the first sum, adding compute and copy times counts their overlap twice.</p>
 </section>
 <section class="part" id="part3">
-<h3>Why one start time per operator is too coarse</h3>
-<p>One way to include waiting is to assign a start time <i>s</i> and finish time <i>f</i> to every operator, then minimize the last finish time. Suppose <i>v</i> needs the entire output of <i>u</i> and the transfer starts after <i>u</i> finishes. Then</p>
+<h3>From a dependency on a tensor to a dependency on rows</h3>
+<p>To see where the overlap comes from, draw an arrow from each transfer to the first operation that needs its result. Suppose <i>v</i> needs the entire output of <i>u</i> and the transfer starts after <i>u</i> finishes. Then <i>v</i>’s start time <i>s</i><sub>v</sub> must allow for the transfer after <i>u</i>’s finish time <i>f</i><sub>u</sub>.</p>
 <div class="equation" role="math" aria-label="s_v \ge f_u + \sum_{i,j} r_{uvij} z_{uvij}.">s<sub>v</sub> ≥ f<sub>u</sub> + ∑<sub>i,j</sub> r<sub>uvij</sub> z<sub>uvij</sub>.</div>
-<p>This lets a weight prefetch run alongside the previous layer. For the up projection the same rule puts <strong>all seven copies ahead of the first multiply</strong>. As long as the projection has only one start time, the scheduler cannot express the green block that starts immediately in the <a href="#plans">tiled plan</a>.</p>
-<p>GPU 0’s first 1,024 rows need only the local normalization result and the weights. Rows 3,072 through 4,095 need a copy from GPU 3. Giving each tile a node lets the first GEMM start while the second waits. To derive each tile’s dependencies, index the products by token row <i>m</i>, output column <i>n</i> and reduction index <i>k</i>. A tile covering <i>I × J × K</i> contributes</p>
+<p>For the whole projection, all seven arrows point to one GEMM. The last arrival sets the bound. In the <a href="#plans">tiled plan</a>, each copy has a different consumer. The local tile has no incoming copy at all.</p>
+<p>GPU 0’s first 1,024 rows need only the local normalization result and the weights. Rows 3,072 through 4,095 need a copy from GPU 3. To see which other splits admit this schedule, index a matrix product by token row <i>m</i>, output column <i>n</i> and reduction index <i>k</i>. A tile covering <i>I × J × K</i> contributes</p>
 <div class="equation" role="math" aria-label="Y[I,J]\gets Y[I,J]+X[I,K]\,W[K,J].">Y[I, J] &nbsp;←&nbsp; Y[I, J] + X[I, K] W[K, J].</div>
 <p>Rows and output columns index disjoint outputs. Splitting either lets a tile finish its part independently. Splitting the reduction axis gives several contributions to the <em>same</em> output. A consumer that needs the final sum must wait for all contributions, even if the first product started early.</p>
 <figure id="fig3"><div class="chart" tabindex="0" role="region" aria-label="Figure 3"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="02-tiles-title 02-tiles-desc" width="732" height="175" viewBox="0 0 732 175">
@@ -1082,14 +1079,14 @@ details::details-content{display:block;content-visibility:visible}details summar
 <p>Call the two smaller GEMM times <i>a</i> and <i>b</i>, and the whole GEMM time <i>f</i>. The whole projection finishes at <i>r + f</i>. The split projection finishes at max(<i>a, r</i>) + <i>b</i>. With fixed durations, splitting wins exactly when</p>
 <div class="equation" role="math" aria-label="a+b-f &lt; \min(a,r).">a + b − f &lt; <span>min</span>(a, r).</div>
 <p>The left side is the extra cost of splitting. The right side is the wait we can remove. If the first GEMM finishes before the copy, it can hide only <i>a</i> microseconds. If the copy finishes first, we save at most <i>r</i>. When the previous kernel covers the entire transfer, the overlap benefit is zero.</p>
-<p>For a sequence of GEMMs, let <i>A</i><sub>i</sub> be the time GEMM <i>i</i> has all its inputs and <i>F</i><sub>i−1</sub> the time its stream finishes the preceding work. Each gap is <strong>max(0, <i>A</i><sub>i</sub> − <i>F</i><sub>i−1</sub>)</strong>. Add those gaps across the up and gate GEMMs and you get the idle row in the table. Benchmark with all inputs ready and every gap disappears.</p>
-<p>The GPU traces confirm the early start. On average, seven of the eight tiles had finished by the end of the last copy. The cost model got the <strong>compute penalty</strong> wrong, though. It lacked exact timings for the two GEMM shapes. In the profiled replays the up kernels totaled <strong>198.9 ± 22.4 µs</strong> whole and <strong>183.5 ± 14.8 µs</strong> tiled per GPU per layer (mean ± sample SD over 16 GPUs × 32 layers).</p>
-<p>The ranking survived the error in compute time because the model saw a much larger saving in idle time. In backward, the gradient also arrived early in the model. This time the model gave that early arrival no credit.</p>
+<p>For a sequence of GEMMs, mark the time <i>A</i><sub>i</sub> when GEMM <i>i</i> has all its inputs and the time <i>F</i><sub>i−1</sub> when its stream finishes the preceding work. The wait for data is <strong>max(0, <i>A</i><sub>i</sub> − <i>F</i><sub>i−1</sub>)</strong>. A benchmark that supplies all the inputs up front removes exactly the gaps we’re trying to measure.</p>
+<p>In the 8B replays, the up GEMMs themselves took <strong>198.9 ± 22.4 µs</strong> per layer in the whole plan and <strong>183.5 ± 4.3 µs</strong> in total in the tiled plan. Of the latter, <strong>115.5 ± 12.8 µs</strong> coincided with copies (same sample as the table above). The down projection started 168 µs earlier. Those numbers differ because the gate, the gaps between kernels and the GEMM durations also enter the comparison.</p>
+<p>This accounts for the early start we saw in forward. To find where the tiled plan gave up its lead, we need to follow the same rows in the opposite direction.</p>
 </section>
 <section class="part" id="part5">
 <h2 id="sec3"><a href="#sec3" class="number" aria-label="Section 4">4</a><span>Backward pass: Two gradients have different deadlines</span></h2>
-<p>In a steady-state layer, the model expected GPU 0 to finish the <strong>block’s input gradient</strong> 34.3 µs earlier in the whole plan. A different reduction finished last in both schedules. The model put the next layer’s copies at that common boundary, too late for the head start to matter.</p>
-<p>To see how the block’s gradient gets delayed, follow the work that produces it. Each projection sends one gradient toward the preceding layer and one toward the optimizer. Take the attention <strong>output projection</strong>. In forward it combines the heads <i>X</i> into <i>Y = XW</i> before the residual addition.</p>
+<p>In forward, the up and gate branches have to meet before the down projection can start. In backward, two branches can read the very same rows and have different deadlines. One feeds the next backward operation. The other supplies a weight update that can wait until the end of the step.</p>
+<p>Consider the attention <strong>output projection</strong>. In forward it combines the heads <i>X</i> into <i>Y = XW</i> before the residual addition.</p>
 <figure class="architecture" id="llama-output"><div class="chart"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="llama-output700-title llama-output700-desc" width="700" height="130" viewBox="0 0 700 130">
 <title id="llama-output700-title">Attention output</title>
 <desc id="llama-output700-desc">Concatenate 32 head outputs, each 128 features wide, to get a row of X. The output projection multiplies by W, mixing features across heads. Add Y to the original block input.</desc>
@@ -1273,7 +1270,7 @@ details::details-content{display:block;content-visibility:visible}details summar
 </svg>
 </div><figcaption><b>Figure 5. Two uses of the same arrival.</b> Follow the highlighted rows of U. They finish block 1 of dX and supply one term in the sum for dW.</figcaption></figure>
 <p>In <i>dX</i>, the token index tells us <strong>where to write</strong>. With weights ready, one block of <i>U</i> finishes those rows. In <i>dW</i>, it tells us <strong>what to sum</strong>. One block supplies only part of the result. This is exactly the distinction between splitting rows and splitting a reduction in <a href="#sec2">Section 3</a>.</p>
-<p>The same copy can serve both branches. A GPU that needs remote rows of <i>U</i> for <i>dW</i> can reuse them to compute <i>dX</i> for its own heads. Charging for two transfers would overprice this layout. Giving both consumers one readiness time would hide the chance to start <i>dX</i> early.</p>
+<p>One peer copy can serve both branches. A GPU that needs remote rows of <i>U</i> for <i>dW</i> can reuse them to compute <i>dX</i> for its own heads. If the two GEMMs share a single “input ready” event after the last copy, the first three blocks of <i>dX</i> lose their head start.</p>
 <blockquote>
 <p>Count each transfer once. Track readiness separately for each consumer.</p>
 </blockquote>
@@ -1390,7 +1387,7 @@ details::details-content{display:block;content-visibility:visible}details summar
 </g>
 </svg></div><figcaption><b>Trace. An MLP weight gradient runs past the last arrival.</b> Time zero marks the end of the last peer copy. Green labels identify token ranges. Purple bars are weight gradients from the MLP. Only the relevant copies and selected GEMMs are shown.</figcaption></figure><aside>Llama 3 70B, first four blocks, 8 H100s, one 16,384-token sequence, BF16 and FlashAttention-3. GPU 6, second block, first Nsight Systems replay. No optimizer step.</aside></div>
 <p>Three tiles finish before the last copy in this window, as they did in 129 of 160 observations (8 GPUs × 4 layers × 5 replays). P1 has all its rows at time zero, yet starts <strong>1,114 µs later</strong>. The purple down-projection weight gradient took the stream 141 µs before the last arrival and kept it for another <strong>1,108 µs</strong> after that arrival.</p>
-<p>Even if P1’s rows arrived a little earlier, it would still be stuck behind that GEMM. Waiting 141 µs before committing the stream could let attention resume sooner, provided the weight gradient fits later. Back in the two-machine 8B run, the same choice comes up on the network, <strong>with the order reversed</strong>.</p>
+<p>Moving P1’s copy a little earlier would leave it behind the same GEMM. One option is to keep the stream free for those 141 µs and run the down weight gradient later, provided it still fits. The same two priorities compete on the network in the 8B run, <strong>with the order reversed</strong>.</p>
 </section>
 <section class="part" id="part6">
 <h2 id="sec4"><a href="#sec4" class="number" aria-label="Section 5">5</a><span>Network queue: Why delaying a reduction can help</span></h2>
@@ -1491,9 +1488,9 @@ details::details-content{display:block;content-visibility:visible}details summar
 </div><figcaption><b>Figure 6. The dX exchange lets attention backward start.</b> The dW all-reduce overlaps that computation. Both messages use the same CUDA stream. Times are in µs from layer entry.</figcaption></figure>
 <p>Look at the <strong>230 µs</strong> gap before the weight-gradient all-reduce. When the <i>dW</i> GEMM finished at 1,969.4 µs, the <i>dX</i> exchange was already running on that stream. It finished at 2,175.0 µs, accounting for <strong>205.6 µs</strong> of the gap. Only <strong>24.6 µs</strong> elapsed between the exchange ending and the all-reduce starting at 2,199.6 µs.</p>
 <p>A ready task waited in both traces. In the 70B trace, the delayed task was the last tile attention needed. Here the delayed task serves the optimizer, so attention can proceed. <strong>The cost of a delay depends on who needs the result next.</strong></p>
-<p>A compiler can test a different order by separating two reasons to wait. For task <i>v</i>, let <i>D(v)</i> be its data producers and <i>Q(v)</i> the immediate predecessors on its serial resources. With an acyclic order, fixed durations <i>t</i> and sources starting at zero, the tile rule from <a href="#sec2">Section 3</a> becomes</p>
+<p>To compare two orders on paper, draw two kinds of arrows. For the all-reduce, one comes from the <i>dW</i> GEMM that produced its input. Another comes from the <i>dX</i> exchange ahead of it on the stream. Call these sets of predecessors <i>D(v)</i> and <i>Q(v)</i> for each task <i>v</i>. With fixed durations <i>t</i> and an acyclic order, the earliest start is the later of the two constraints.</p>
 <div class="equation" role="math" aria-label="s_v=\max_{u\in D(v)\cup Q(v)} f_u,\qquad f_v=s_v+t_v.">s<sub>v</sub> = <span>max</span><sub>u ∈ D(v) ∪ Q(v)</sub> f<sub>u</sub>, &emsp; f<sub>v</sub> = s<sub>v</sub> + t<sub>v</sub>.</div>
-<p>To compare orders, change the queue edges and recompute finish times on <strong>both branches</strong>. A legal order must avoid cycles and keep collectives consistent across <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/groups.html">participating ranks</a>. The equation assumes fixed durations. In <a href="#fig6">Figure 6</a> that makes it worth checking whether attention and NCCL could actually run together.</p>
+<p>Swap the queue order and follow <strong>both branches</strong> until they meet. The all-reduce might finish sooner while attention starts later. Any reordering must keep collectives consistent across <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/groups.html">participating ranks</a>. The fixed-duration assumption also deserves a check on the GPU.</p>
 </section>
 <section class="part" id="part7">
 <h3>GPU resources: The two kernels ran on different SMs</h3>
@@ -1724,8 +1721,8 @@ details::details-content{display:block;content-visibility:visible}details summar
 <p>In the two 8B plans, the stream assignment was identical. The difference was <strong>where the compute stream waited</strong>. The network stream records an event when the cross-machine reduction finishes. Every kernel queued after the wait inherits that dependency.</p>
 </section>
 <section class="part" id="part9">
-<h2 id="sec6"><a href="#sec6" class="number" aria-label="Section 7">7</a><span>Diagnosis: A zero-cost merge can delay the next layer</span></h2>
-<p>In the whole plan, the compute stream produces the block’s input gradient before waiting for the network event. The tiled plan waits first. That puts Q’s weight reduction on the path to the preceding layer even though the input gradient only needs the local reduction in <a href="#fig7">Figure 7</a>.</p>
+<h2 id="sec6"><a href="#sec6" class="number" aria-label="Section 7">7</a><span>Diagnosis: A stream wait delays the handoff between layers</span></h2>
+<p>The whole plan computes the block’s input gradient and signals its peers, then waits for Q’s weight-gradient all-reduce. The tiled plan waits first. The gradient calculation itself depends only on the local reduction in <a href="#fig7">Figure 7</a> and the local inputs shown below.</p>
 <figure class="architecture" id="llama-backward"><div class="chart"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="llama-backward700-title llama-backward700-desc" width="700" height="169" viewBox="0 0 700 169">
 <title id="llama-backward700-title">Block backward</title>
 <desc id="llama-backward700-desc">The sum of Q, K and V contributions passes through a local reduce-scatter, then RMSNorm backward. Add the gradient through the residual connection to get the input gradient for the preceding block. The Q weight gradient takes a separate route to the optimizer.</desc>
@@ -1822,7 +1819,7 @@ details::details-content{display:block;content-visibility:visible}details summar
 </g>
 </svg>
 </div></figure>
-<p>Here <i>dX</i> means the <strong>whole block’s input gradient</strong>. Q’s all-reduce updates the weight gradient in place, so the node that merges its result has no arithmetic left to perform. The planner assigns it <strong>zero duration</strong>. The merge still depends on the network event. Put it just before <i>dX</i> on the compute stream and the event blocks <i>dX</i> as well.</p>
+<p>Here <i>dX</i> means the <strong>whole block’s input gradient</strong>. Q’s all-reduce writes its result in place. In <a href="#fig9">Figure 9</a> the diamond marks where the compute stream joins that result, labeled <em>merge</em>. It adds no arithmetic. Its position still matters because every kernel behind it must wait for Q, including <i>dX</i> in the tiled plan.</p>
 <figure id="fig9"><div class="chart" tabindex="0" role="region" aria-label="Figure 9"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="10-merge-title 10-merge-desc" width="726" height="186" viewBox="0 0 726 186">
 <title id="10-merge-title">When a zero-duration merge makes the stream wait</title>
 <desc id="10-merge-desc">The whole plan computes dX before the wait for the Q gradient reduction. Reversing them in the tiled plan makes dX wait.</desc>
@@ -1904,46 +1901,23 @@ publish_dX_to_peers(comp)
 <div class="withnote"><p>In the whole plan, a peer can receive the signal to fetch <i>dX</i> while Q’s all-reduce is still running. In the tiled plan the signal must wait for the all-reduce too.</p><aside class="right">Publication stands for writing a readiness flag for the peer GPUs. The local CUDA event tracks the all-reduce. The peers check their flags before pulling the gradient.</aside></div>
 </section>
 <section class="part" id="part10">
-<h3>The sender can finish the gradient earlier</h3>
-<p>This gives us a check against the GPU traces. If the wait precedes <i>dX</i>, that kernel can never finish before Q’s all-reduce. Across 16 GPUs and the 31 backward layers with a successor, <i>dX</i> finished first in <strong>235 of 496</strong> windows in the whole plan and <strong>0 of 496</strong> in the tiled plan.</p>
-<p>The wait only costs time while the reduction is still running. Take the first two backward layers on GPU 0 in the whole trace. If <i>dX</i> started at <i>t</i> and Q’s all-reduce ended at <i>q</i>, placing the wait first would push the earliest start to max(<i>t, q</i>). Holding the other timings fixed, the local head start is <strong>max(0, <i>q − t</i>)</strong>.</p>
-<div class="measure"><div class="scroll" tabindex="0" role="region" aria-label="Timing table"><table>
-<thead>
-<tr>
-<th>Time in µs</th>
-<th>First layer</th>
-<th>Second layer</th>
-</tr>
-</thead>
+<h3>On the sender, the wait matters only while Q is in flight</h3>
+<p>Across 16 GPUs and 31 backward layers with a successor, the whole plan started <i>dX</i> before Q’s all-reduce ended in <strong>247 of 496</strong> cases. In <strong>235</strong> of those, the entire kernel fit. In the tiled plan, <i>dX</i> never started before Q finished.</p>
+<p>The first two layers in GPU 0’s backward pass show when the order matters. In both, the whole plan put <i>dX</i> first. Only the first layer had a reduction still in flight when the kernel started.</p>
+<div class="measure"><div class="scroll" tabindex="0" role="region" aria-label="Gradient and reduction times on GPU 0"><table>
+<thead><tr><th>Time in µs</th><th>First layer</th><th>Second layer</th></tr></thead>
 <tbody>
-<tr>
-<td>dX start, observed</td>
-<td>3,850.565</td>
-<td>3,795.461</td>
-</tr>
-<tr>
-<td>Q all-reduce end, observed</td>
-<td>3,955.365</td>
-<td>3,687.941</td>
-</tr>
-<tr>
-<td>dX start with wait first, modeled</td>
-<td>3,955.365</td>
-<td>3,795.461</td>
-</tr>
-<tr>
-<td><strong>Head start from dX first</strong></td>
-<td><strong>104.800</strong></td>
-<td><strong>0</strong></td>
-</tr>
-</tbody>
-</table></div><p class="note">Local calculation from the whole-plan trace, relative to entry into each layer. It assumes immediate event delivery and no change in contention.</p></div>
-<p>Across the 496 windows in the whole plan, this calculation gives <i>dX</i> a head start in 247. In 235 the entire kernel fit before Q finished. In the other 12 it got partway through.</p>
-<p>Look at the first layer. The kernel took 15.744 µs and finished at 3,866.309 µs. That left <strong>89.056 µs</strong> before Q finished. GPU 0 still had to wait for Q to leave the layer. A peer could use that interval to copy the result. In the second layer Q was already done, so there was no such opportunity.</p>
+<tr><td>dX starts</td><td>3,850.565</td><td>3,795.461</td></tr>
+<tr><td>dX ends</td><td>3,866.309</td><td>3,811.653</td></tr>
+<tr><td>Q all-reduce ends</td><td>3,955.365</td><td>3,687.941</td></tr>
+<tr><td><strong>Time left on Q at dX end</strong></td><td><strong>89.056</strong></td><td><strong>0</strong></td></tr>
+</tbody></table></div>
+<p class="note">Whole plan, GPU 0. Times are relative to layer entry. The last row counts only the time Q was still running after <i>dX</i> finished. The first layer continues the timeline in <a href="#fig6">Figure 6</a>.</p></div>
+<p>The first layer’s <i>dX</i> kernel took just 15.744 µs. It left a peer up to <strong>89.056 µs</strong> to fetch the result before GPU 0 finished Q. In the second layer, Q finished before <i>dX</i> even started. Putting the wait first there would have left no outstanding reduction to wait for.</p>
 </section>
 <section class="part" id="part11">
 <h3>The receiver can use time the sender cannot</h3>
-<p>The model lost that opportunity by starting the copies at entry to the following layer. A real peer can start once the sender publishes the rows and the peer’s copy engine is free. If the copy finishes before the streams join, it adds nothing to the wait at the boundary.</p>
+<p>It’s easy to look for those 89 µs on the wrong GPU. GPU 0 produces rows for seven peers. The copies on GPU 0’s own timeline bring rows <strong>from</strong> those peers. To find out whether publishing GPU 0’s rows early helped, we have to look at a receiver.</p>
 <figure id="fig10"><div class="chart" tabindex="0" role="region" aria-label="Figure 10"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="11-boundary-title 11-boundary-desc" width="716" height="208" viewBox="0 0 716 208">
 <title id="11-boundary-title">The same local finish can hide different handoff times</title>
 <desc id="11-boundary-desc">Publishing early lets the peer copy finish before the other work. Publishing late extends the join by the unfinished portion of the copy.</desc>
@@ -2021,25 +1995,17 @@ publish_dX_to_peers(comp)
 </g>
 </svg>
 </div><figcaption><b>Figure 10. Equal local completion times, different peer arrivals.</b> In this thought experiment we delay publication while keeping the end of local computation fixed. Only the second copy extends the join.</figcaption></figure>
-<p>Let <i>t</i><sub>x</sub> be the publication time and <i>t</i><sub>o</sub> the finish time of the other work that must complete before the next layer. A planner that sees only local completion records</p>
+<p>Consider one sender and one receiver. The sender publishes its rows at <i>t</i><sub>x</sub> and finishes the rest of its work at <i>t</i><sub>o</sub>. Its local completion time is</p>
 <div class="equation" role="math" aria-label="T_{\mathrm{local}}=\max(t_x,t_o).">T<sub><span>local</span></sub> = <span>max</span>(t<sub>x</sub>, t<sub>o</sub>).</div>
 <p>If a peer immediately starts a copy of duration <i>c</i>, with negligible signaling overhead, the earliest join is</p>
 <div class="equation" role="math" aria-label="T_{\mathrm{join}}=\max(t_x+c,t_o).">T<sub><span>join</span></sub> = <span>max</span>(t<sub>x</sub> + c, t<sub>o</sub>).</div>
 <p>When <i>t</i><sub>x</sub> comes first, <i>t</i><sub>o</sub> − <i>t</i><sub>x</sub> is how much of the copy can fit before the join. Whatever remains is the <strong>residual wait</strong> from <a href="#sec2">Section 3</a>. In forward a GEMM could start on local rows. Here a peer’s copy engine can start on a published gradient.</p>
-<p>Now return to the <a href="#sec3">34.3 µs head start</a>. In the model’s queue for GPU 0, another all-reduce finishes after Q’s reduction. That last operation sets the local finish time.</p>
-<div class="measure"><div class="scroll" tabindex="0" role="region" aria-label="Modeled backward time"><table>
-<thead><tr><th>Estimate, µs</th><th>Whole plan</th><th>Tiled plan</th></tr></thead>
-<tbody>
-<tr><td>Block input gradient ready</td><td>3,310.83</td><td>3,345.17</td></tr>
-<tr><td>Last all-reduce ends</td><td>3,353.49</td><td>3,353.49</td></tr>
-<tr><td><strong>Possible copy window</strong></td><td><strong>42.66</strong></td><td><strong>8.32</strong></td></tr>
-</tbody></table></div>
-<p class="note">GPU 0, one steady-state backward layer. Times are relative to layer entry in the queue model, before adjustments for kernel launches.</p></div>
-<p>Both plans handed the same local finish time to the next layer. The model charged for the peer copy starting there, so it credited <strong>zero overlap in both cases</strong>. That explains the tie. How much of the window a peer can use depends on when its copy engine is free.</p>
+<p>The distinction shows up even in the tiled trace. In <strong>55 of 496</strong> cases, a GPU was copying rows from peers while its own Q all-reduce was still running. Yet that GPU always waited for Q before producing its own <i>dX</i>. Both can be true because a peer can finish its reduction first.</p>
+<p>To see where the two plans diverge, mark the end of each GPU’s <i>dX</i> kernel and the end of its last incoming copy on that same GPU’s timeline. This lets us separate a delay in producing local rows from a delay in receiving the rest.</p>
 </section>
 <section class="part" id="part12">
 <h3>Back to the full step: Most of the gap came after the kernel</h3>
-<p>If the handoff matters, looking only at the sender’s kernel should miss much of the gap. In the 8B Nsight Systems replays, start at the last local reduce-scatter from <a href="#fig7">Figure 7</a> and stop when the layer barrier completes. Call this the <strong>backward tail</strong>. On each GPU’s clock, mark when its own <i>dX</i> kernel finishes and when its last incoming copy finishes.</p>
+<p>Return to the two plans in <a href="#fig1">Figure 1</a>. Start at the end of the last local reduce-scatter in <a href="#fig7">Figure 7</a> and stop when the layer barrier releases the GPU. The two timestamps above split this <strong>backward tail</strong> into three intervals.</p>
 <div class="measure"><div class="scroll" tabindex="0" role="region" aria-label="Timing table"><table>
 <thead>
 <tr>
@@ -2077,14 +2043,14 @@ publish_dX_to_peers(comp)
 </tbody>
 </table></div><p class="note">Mean ± sample SD of per-GPU totals across 16 GPUs. The last three rows partition the backward tail. The final backward layer has no next decoder layer to feed.</p></div>
 <p>Over 32 layers the forward MLPs took <strong>5.35 ms less</strong> in the tiled trace. Across the 31 backward layers with a successor, the tail took <strong>5.37 ms more</strong>. Only <strong>0.88 ms</strong> of the difference had accumulated when local <i>dX</i> finished. Another <strong>2.43 ms</strong> accumulated before the last incoming copy ended, and <strong>2.06 ms</strong> before the barrier completed.</p>
-<p>Most of the gap accumulated after the local kernel ended. Each GPU had finished its own work on the gradient but still needed rows from seven peers. These traces locate the gap. Isolating how much the wait alone caused would require moving it in an otherwise fixed schedule.</p>
+<p>The largest difference was between finishing the local gradient and receiving the last rows from peers. A trace that stopped at the local kernel would miss that interval entirely. These measurements locate the delay across the two plans. They leave open how much of it moving the wait alone would recover.</p>
 </section>
 <section class="part" id="part13">
-<h2 id="sec7"><a href="#sec7" class="number" aria-label="Section 8">8</a><span>Compiler design: Keep the times the next layer needs</span></h2>
-<p>An additive objective can narrow the search over layouts, as <a href="https://arxiv.org/pdf/2611.08660#page=16">AutoParallel’s results</a> illustrate. When comparing schedules for one layout, a planner that breaks ties at the end of each layer can throw away a schedule that would save time on the next GPU.</p>
-<p>One option is to keep <strong>when each peer can read its rows</strong> alongside the local finish time. If the receiver’s copy engine is busy past both releases, an earlier release buys nothing. If the receiver can start sooner, compare the two schedules at the next join. A planner could keep both candidates until it has enough of the receiver’s schedule to make that comparison.</p>
+<h2 id="sec7"><a href="#sec7" class="number" aria-label="Section 8">8</a><span>Auto-parallelization: Comparing schedules for the same layout</span></h2>
+<p>The <a href="#sec2">additive objective</a> helps compare layouts, as <a href="https://arxiv.org/pdf/2611.08660#page=16">AutoParallel’s results</a> illustrate. Even after selecting a layout, a compiler has latitude at both ends of a transfer. It can make a producer signal as soon as a useful subset of rows is ready. It can also move a wait down the receiving stream until just before the first operation that depends on the result.</p>
+<p>One way to evaluate either change is to extend the comparison to the first operation that needs both branches. For the tiled GEMM, include the gate and check when the down projection can start. For the CUDA wait, follow the published gradient onto the receiving GPU. If its copy engine is busy past both release times, the earlier signal buys nothing.</p>
 <h2 id="summary"><a href="#summary" class="number" aria-label="Section 9">9</a><span>Summary</span></h2>
-<p>The model got the forward ranking right because it followed the up and gate projections until their results met. It missed the backward penalty because it started every peer copy at a layer boundary, even when the gradient was already available.</p>
+<p>The tiled plan’s forward advantage nearly disappeared in backward. The two choices that stand out in the traces can be combined. A useful next experiment would keep the tiled forward pass and move just the backward wait past the gradient handoff.</p>
 <p>Four checks help decide whether an overlap opportunity will shorten the step.</p>
 <ol>
 <li><strong>Start the clock when the consumer is free.</strong> Only the remaining wait can pay for extra work, such as running smaller GEMMs.</li>
@@ -2132,7 +2098,7 @@ publish_dX_to_peers(comp)
 </details>
 <details>
 <summary>Timing and trace collection</summary>
-<p>Both plans ran on the same 16 H100s with identical inputs, whole first. CUDA events timed each step. The reported times use the slowest rank and its phase breakdown. The variation in <a href="#fig1">Figure 1</a> is within each run. Separate Nsight Systems replays locate the waits. <a href="#fig6">Figure 6</a> and the first layer in the wait calculation use GPU 0’s clock in the same backward layer.</p>
+<p>Both plans ran on the same 16 H100s with identical inputs, whole first. CUDA events timed each step. The reported times use the slowest rank and its phase breakdown. The variation in <a href="#fig1">Figure 1</a> is within each run. Separate Nsight Systems replays locate the waits. <a href="#fig6">Figure 6</a> and the first column of the sender table use GPU 0’s clock in the same backward layer.</p>
 </details>
 </section>
 <section class="part" id="part15">
